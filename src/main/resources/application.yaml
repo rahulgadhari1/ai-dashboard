@@ -1,0 +1,58 @@
+server:
+  port: 8090
+
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/analytics
+    username: postgres
+    password: postgres
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+
+  ai:
+    ollama:
+      base-url: http://localhost:11434
+
+      chat:
+        options:
+          model: dashboard-agent
+          temperature: 0
+
+    mcp:
+      server:
+        name: analytics-mcp
+        version: 1.0.0
+        type: sync
+
+app:
+  file-discovery:
+    enabled: true
+    roots:
+      - C:/AI PSO/Analytics/analytics-data
+      - C:/AI PSO/Analytics/uploads
+
+logging:
+  level:
+    org.springframework.ai: DEBUG
+    com.bayer.ai.aidashboard: DEBUG
+
+dashboard:
+  semantic:
+    bootstrap:
+      enabled: false
+  adaptive:
+    enabled: true
+    allowed-connections: default
+    use-primary-learning-store: false
+  learning:
+    datasource:
+      url: jdbc:postgresql://localhost:5432/analytics
+      username: postgres
+      password: postgres
+      driver-class-name: org.postgresql.Driver
+      hikari:
+        maximum-pool-size: 3
+        connection-timeout: 5000

@@ -1,0 +1,363 @@
+package com.bayer.ai.aidashboard.adaptive;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class GenericSemanticResolutionService {
+
+    private static final Set<String> TEMPORAL_TRIGGERS = Set.of(
+            "time", "date", "month", "monthly", "year", "yearly",
+            "quarter", "quarterly", "week", "weekly", "day", "daily", "period", "trend"
+    );
+
+    private static final Set<String> TEMPORAL_DIMENSION_WORDS = Set.of(
+            "date", "time", "month", "year", "quarter", "week", "day", "timestamp"
+    );
+
+    private final SchemaKnowledgeService knowledge;
+    private final SemanticDefinitionRepository definitions;
+
+    public ResolvedAnalyticalRequest resolve(
+            String connectionId,
+            String question
+    ) {
+        if (question == null || question.isBlank()) {
+            log.warn("Semantic resolution rejected blank question for connection={}", connectionId);
+            throw new IllegalArgumentException("Question required");
+        }
+
+        SchemaSnapshot snapshot = knowledge.current(connectionId);
+        log.info("Resolving semantic concepts. connection={}, fingerprint={}, question='{}'",
+                connectionId, snapshot.fingerprint(), question);
+
+        List<SemanticDefinitionRepository.Definition> approved =
+                definitions.approved(
+                        connectionId,
+                        snapshot.fingerprint()
+                );
+        log.debug("Loaded {} approved semantic definitions for connection={}, fingerprint={}",
+                approved == null ? 0 : approved.size(), connectionId, snapshot.fingerprint());
+
+        Set<String> questionTokens = canonicalTokens(question);
+        String normalizedQuestion = " " + normalize(question) + " ";
+
+        List<ResolvedAnalyticalRequest.Binding> dimensions = new ArrayList<>();
+        List<ResolvedAnalyticalRequest.Binding> measures = new ArrayList<>();
+        List<ResolvedAnalyticalRequest.Calculation> calculations = new ArrayList<>();
+        Set<String> unresolved = new LinkedHashSet<>();
+
+        if (approved != null && !approved.isEmpty()) {
+            Map<String, List<SemanticDefinitionRepository.Definition>> matches = new LinkedHashMap<>();
+
+            for (var definition : approved) {
+                String normalizedTerm = normalize(definition.term());
+                if (normalizedTerm.isBlank()) {
+                    continue;
+                }
+
+                if (matchesTerm(normalizedQuestion, questionTokens, normalizedTerm)) {
+                    matches.computeIfAbsent(
+                            normalizedTerm,
+                            ignored -> new ArrayList<>()
+                    ).add(definition);
+                }
+            }
+
+            boolean hasTemporalMatch = matches.keySet().stream()
+                    .anyMatch(term -> singularTokens(term).stream().anyMatch(TEMPORAL_DIMENSION_WORDS::contains));
+            boolean questionWantsTime = questionTokens.stream().anyMatch(TEMPORAL_TRIGGERS::contains);
+
+            if (!hasTemporalMatch && questionWantsTime) {
+                Map<String, List<SemanticDefinitionRepository.Definition>> temporalCandidates = new LinkedHashMap<>();
+                for (var definition : approved) {
+                    if (!"DIMENSION".equalsIgnoreCase(definition.kind())) {
+                        continue;
+                    }
+                    String normalizedTerm = normalize(definition.term());
+                    String normalizedCol = normalize(definition.column());
+                    boolean isTemporal = singularTokens(normalizedTerm).stream().anyMatch(TEMPORAL_DIMENSION_WORDS::contains)
+                            || singularTokens(normalizedCol).stream().anyMatch(TEMPORAL_DIMENSION_WORDS::contains);
+                    if (isTemporal && !normalizedTerm.isBlank()) {
+                        temporalCandidates.computeIfAbsent(normalizedTerm, ignored -> new ArrayList<>()).add(definition);
+                    }
+                }
+                if (temporalCandidates.size() == 1) {
+                    var entry = temporalCandidates.entrySet().iterator().next();
+                    if (entry.getValue().size() == 1) {
+                        matches.putIfAbsent(entry.getKey(), entry.getValue());
+                        log.debug("Auto-selected unique temporal dimension '{}' for temporal question", entry.getKey());
+                    }
+                }
+            }
+
+            log.debug("Matched {} candidate semantic terms for question='{}': {}",
+                    matches.size(), question, matches.keySet());
+
+            Set<String> measureTables = new LinkedHashSet<>();
+            for (var definition : approved) {
+                if ("MEASURE".equalsIgnoreCase(definition.kind())) {
+                    String normalizedTerm = normalize(definition.term());
+                    if (!normalizedTerm.isBlank() && matchesTerm(normalizedQuestion, questionTokens, normalizedTerm)) {
+                        if (definition.table() != null) {
+                            measureTables.add(definition.table().toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+            }
+
+            List<String> matchedTerms = new ArrayList<>(matches.keySet());
+            matchedTerms.sort(Comparator.comparingInt(String::length).reversed());
+
+            for (String term : matchedTerms) {
+                List<SemanticDefinitionRepository.Definition> candidates = matches.get(term);
+
+                SemanticDefinitionRepository.Definition definition;
+                if (candidates.size() == 1) {
+                    definition = candidates.get(0);
+                } else {
+                    definition = disambiguateByForeignKey(snapshot, measureTables, candidates);
+                    if (definition == null) {
+                        log.warn("Ambiguous semantic definition for term='{}', candidateCount={}",
+                                term, candidates.size());
+                        unresolved.add("Ambiguous semantic definition: " + term);
+                        continue;
+                    }
+                    log.info("Disambiguated term='{}' to {}.{} via foreign key alignment",
+                            term, definition.table(), definition.column());
+                }
+
+                String kind = definition.kind() == null
+                        ? ""
+                        : definition.kind().toUpperCase(Locale.ROOT);
+
+                if ("RATIO".equals(kind)) {
+                    if (definition.numerator() == null || definition.denominator() == null) {
+                        log.warn("Ratio definition missing dependencies for term='{}'", definition.term());
+                        unresolved.add(definition.term() + " (missing ratio dependencies)");
+                        continue;
+                    }
+
+                    calculations.add(
+                            new ResolvedAnalyticalRequest.Calculation(
+                                    definition.term(),
+                                    "DIVIDE",
+                                    definition.numerator(),
+                                    definition.denominator(),
+                                    "NULL"
+                            )
+                    );
+                    continue;
+                }
+
+                if (!kind.equals("DIMENSION") && !kind.equals("MEASURE")) {
+                    log.warn("Unsupported semantic definition kind='{}' for term='{}'",
+                            kind, definition.term());
+                    unresolved.add(definition.term() + " (unsupported kind)");
+                    continue;
+                }
+
+                Optional<SchemaSnapshot.TableInfo> table = snapshot.tables()
+                        .stream()
+                        .filter(t -> Objects.equals(t.schema(), definition.schema())
+                                && Objects.equals(t.name(), definition.table()))
+                        .findFirst();
+
+                if (table.isEmpty()) {
+                    log.warn("Source table missing for term='{}', schema={}, table={}",
+                            definition.term(), definition.schema(), definition.table());
+                    unresolved.add(definition.term() + " (source table missing)");
+                    continue;
+                }
+
+                Optional<SchemaSnapshot.ColumnInfo> column = table.get()
+                        .columns()
+                        .stream()
+                        .filter(c -> Objects.equals(c.name(), definition.column()))
+                        .findFirst();
+
+                if (column.isEmpty()) {
+                    log.warn("Source column missing for term='{}', table={}, column={}",
+                            definition.term(), definition.table(), definition.column());
+                    unresolved.add(definition.term() + " (source column missing)");
+                    continue;
+                }
+
+                var binding = new ResolvedAnalyticalRequest.Binding(
+                        definition.term(),
+                        definition.schema(),
+                        definition.table(),
+                        definition.column(),
+                        column.get().jdbcType(),
+                        kind,
+                        definition.aggregation()
+                );
+
+                if ("DIMENSION".equals(kind)) {
+                    dimensions.add(binding);
+                } else {
+                    measures.add(binding);
+                }
+            }
+
+            Set<String> measureTerms = new HashSet<>();
+            for (var measure : measures) {
+                measureTerms.add(normalize(measure.businessTerm()));
+            }
+
+            for (var calculation : calculations) {
+                if (!measureTerms.contains(normalize(calculation.numeratorTerm()))
+                        || !measureTerms.contains(normalize(calculation.denominatorTerm()))) {
+                    log.warn("Unresolved ratio dependencies for calculation='{}'",
+                            calculation.businessTerm());
+                    unresolved.add(calculation.businessTerm() + " (unresolved ratio dependencies)");
+                }
+            }
+        } else {
+            log.info("No approved semantic definitions found; deriving schema-agnostic bindings from snapshot for connection={}",
+                    connectionId);
+            for (SchemaSnapshot.TableInfo table : snapshot.tables()) {
+                for (SchemaSnapshot.ColumnInfo col : table.columns()) {
+                    String term = col.name().replace('_', ' ').trim();
+                    if (term.isBlank()) {
+                        continue;
+                    }
+                    String type = col.jdbcType() == null ? "" : col.jdbcType().toLowerCase(Locale.ROOT);
+                    String lowerCol = col.name().toLowerCase(Locale.ROOT);
+                    boolean isId = lowerCol.equals("id") || lowerCol.endsWith("_id") || lowerCol.endsWith("_key");
+                    boolean isNumeric = type.matches(".*(int|numeric|decimal|double|float|real|money).*");
+                    boolean isDateOrTime = type.contains("date") || type.contains("time")
+                            || lowerCol.contains("date") || lowerCol.contains("month")
+                            || lowerCol.contains("year") || lowerCol.contains("time");
+
+                    String kind = (!isId && isNumeric && !isDateOrTime) ? "MEASURE" : "DIMENSION";
+                    String agg = "MEASURE".equals(kind) ? "SUM" : null;
+
+                    var binding = new ResolvedAnalyticalRequest.Binding(
+                            term,
+                            table.schema(),
+                            table.name(),
+                            col.name(),
+                            col.jdbcType(),
+                            kind,
+                            agg
+                    );
+
+                    if ("MEASURE".equals(kind)) {
+                        measures.add(binding);
+                    } else {
+                        dimensions.add(binding);
+                    }
+                }
+            }
+        }
+
+        if (dimensions.isEmpty() && measures.isEmpty() && calculations.isEmpty()) {
+            log.warn("No semantic concepts resolved for connection={}, question='{}'",
+                    connectionId, question);
+            unresolved.add("No approved semantic concepts matched this question");
+        }
+
+        boolean clarification = !unresolved.isEmpty();
+        log.info("Semantic resolution complete. connection={}, dimensions={}, measures={}, calculations={}, clarification={}, unresolved={}",
+                connectionId, dimensions.size(), measures.size(), calculations.size(), clarification, unresolved);
+
+        return new ResolvedAnalyticalRequest(
+                connectionId,
+                snapshot.fingerprint(),
+                question,
+                dimensions,
+                measures,
+                calculations,
+                new ArrayList<>(unresolved),
+                clarification,
+                clarification
+                        ? "Please clarify or approve these analytical concepts: "
+                        + String.join("; ", unresolved)
+                        : null
+        );
+    }
+
+    private SemanticDefinitionRepository.Definition disambiguateByForeignKey(
+            SchemaSnapshot snapshot,
+            Set<String> measureTables,
+            List<SemanticDefinitionRepository.Definition> candidates
+    ) {
+        if (measureTables.isEmpty() || snapshot.foreignKeys() == null || snapshot.foreignKeys().isEmpty()) {
+            return null;
+        }
+
+        Set<String> reachableTables = new LinkedHashSet<>(measureTables);
+        for (var fk : snapshot.foreignKeys()) {
+            String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
+            String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
+            if (measureTables.contains(src) && !tgt.isBlank()) {
+                reachableTables.add(tgt);
+            }
+        }
+
+        List<SemanticDefinitionRepository.Definition> directlyConnected = new ArrayList<>();
+        for (var cand : candidates) {
+            String candTable = cand.table() == null ? "" : cand.table().toLowerCase(Locale.ROOT);
+            if (measureTables.contains(candTable) || reachableTables.contains(candTable)) {
+                directlyConnected.add(cand);
+            }
+        }
+
+        return directlyConnected.size() == 1 ? directlyConnected.get(0) : null;
+    }
+
+    private boolean matchesTerm(String normalizedQuestion, Set<String> questionTokens, String normalizedTerm) {
+        if (normalizedQuestion.contains(" " + normalizedTerm + " ")) {
+            return true;
+        }
+        Set<String> termTokens = singularTokens(normalizedTerm);
+        return !termTokens.isEmpty() && questionTokens.containsAll(termTokens);
+    }
+
+    private Set<String> canonicalTokens(String text) {
+        Set<String> tokens = new LinkedHashSet<>();
+        for (String raw : normalize(text).split("\\s+")) {
+            if (raw.isBlank()) {
+                continue;
+            }
+            tokens.add(singularize(raw));
+        }
+        return tokens;
+    }
+
+    private Set<String> singularTokens(String normalized) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String raw : normalized.split("\\s+")) {
+            if (raw.isBlank()) {
+                continue;
+            }
+            out.add(singularize(raw));
+        }
+        return out;
+    }
+
+    private String singularize(String word) {
+        if (word.endsWith("ies") && word.length() > 4) {
+            return word.substring(0, word.length() - 3) + "y";
+        }
+        if (word.endsWith("s") && !word.endsWith("ss") && word.length() > 3) {
+            return word.substring(0, word.length() - 1);
+        }
+        return word;
+    }
+
+    private String normalize(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9]+", " ")
+                .trim();
+    }
+}
