@@ -199,9 +199,31 @@ public class GenericSemanticResolutionService {
                 );
 
                 if ("DIMENSION".equals(kind)) {
-                    dimensions.add(binding);
+                    addUniqueBinding(dimensions, binding);
                 } else {
-                    measures.add(binding);
+                    addUniqueBinding(measures, binding);
+                }
+            }
+
+            // Generic FK-connected dimension fallback ONLY for non-numeric columns not already bound as measures.
+            if (!measures.isEmpty() && dimensions.isEmpty()) {
+                Set<String> measureTablesForFallback = new LinkedHashSet<>();
+                for (var m : measures) {
+                    if (m.table() != null) {
+                        measureTablesForFallback.add(m.table().toLowerCase(Locale.ROOT));
+                    }
+                }
+                Set<String> reachable = reachableTables(snapshot, measureTablesForFallback);
+                for (String token : questionTokens) {
+                    if (token.length() < 3 || TEMPORAL_TRIGGERS.contains(token)) {
+                        continue;
+                    }
+                    findUniqueDimensionColumnBinding(snapshot, reachable, measures, token)
+                            .ifPresent(match -> {
+                                addUniqueBinding(dimensions, match);
+                                log.info("Generic fallback bound dimension '{}' -> {}.{}",
+                                        token, match.table(), match.column());
+                            });
                 }
             }
 
@@ -221,40 +243,7 @@ public class GenericSemanticResolutionService {
         } else {
             log.info("No approved semantic definitions found; deriving schema-agnostic bindings from snapshot for connection={}",
                     connectionId);
-            for (SchemaSnapshot.TableInfo table : snapshot.tables()) {
-                for (SchemaSnapshot.ColumnInfo col : table.columns()) {
-                    String term = col.name().replace('_', ' ').trim();
-                    if (term.isBlank()) {
-                        continue;
-                    }
-                    String type = col.jdbcType() == null ? "" : col.jdbcType().toLowerCase(Locale.ROOT);
-                    String lowerCol = col.name().toLowerCase(Locale.ROOT);
-                    boolean isId = lowerCol.equals("id") || lowerCol.endsWith("_id") || lowerCol.endsWith("_key");
-                    boolean isNumeric = type.matches(".*(int|numeric|decimal|double|float|real|money).*");
-                    boolean isDateOrTime = type.contains("date") || type.contains("time")
-                            || lowerCol.contains("date") || lowerCol.contains("month")
-                            || lowerCol.contains("year") || lowerCol.contains("time");
-
-                    String kind = (!isId && isNumeric && !isDateOrTime) ? "MEASURE" : "DIMENSION";
-                    String agg = "MEASURE".equals(kind) ? "SUM" : null;
-
-                    var binding = new ResolvedAnalyticalRequest.Binding(
-                            term,
-                            table.schema(),
-                            table.name(),
-                            col.name(),
-                            col.jdbcType(),
-                            kind,
-                            agg
-                    );
-
-                    if ("MEASURE".equals(kind)) {
-                        measures.add(binding);
-                    } else {
-                        dimensions.add(binding);
-                    }
-                }
-            }
+            deriveFromSnapshot(snapshot, dimensions, measures);
         }
 
         if (dimensions.isEmpty() && measures.isEmpty() && calculations.isEmpty()) {
@@ -283,6 +272,126 @@ public class GenericSemanticResolutionService {
         );
     }
 
+    private void addUniqueBinding(
+            List<ResolvedAnalyticalRequest.Binding> target,
+            ResolvedAnalyticalRequest.Binding candidate
+    ) {
+        boolean exists = target.stream().anyMatch(b ->
+                Objects.equals(b.schema(), candidate.schema())
+                        && Objects.equals(b.table(), candidate.table())
+                        && Objects.equals(b.column(), candidate.column()));
+        if (!exists) {
+            target.add(candidate);
+        }
+    }
+
+    private void deriveFromSnapshot(
+            SchemaSnapshot snapshot,
+            List<ResolvedAnalyticalRequest.Binding> dimensions,
+            List<ResolvedAnalyticalRequest.Binding> measures
+    ) {
+        if (snapshot.tables() == null) {
+            return;
+        }
+        for (SchemaSnapshot.TableInfo table : snapshot.tables()) {
+            for (SchemaSnapshot.ColumnInfo col : table.columns()) {
+                String term = col.name().replace('_', ' ').trim();
+                if (term.isBlank()) {
+                    continue;
+                }
+                String type = col.jdbcType() == null ? "" : col.jdbcType().toLowerCase(Locale.ROOT);
+                String lowerCol = col.name().toLowerCase(Locale.ROOT);
+                boolean isId = lowerCol.equals("id") || lowerCol.endsWith("_id") || lowerCol.endsWith("_key");
+                boolean isNumeric = type.matches(".*(int|numeric|decimal|double|float|real|money).*");
+                boolean isDateOrTime = type.contains("date") || type.contains("time")
+                        || lowerCol.contains("date") || lowerCol.contains("month")
+                        || lowerCol.contains("year") || lowerCol.contains("time");
+
+                String kind = (!isId && isNumeric && !isDateOrTime) ? "MEASURE" : "DIMENSION";
+                String agg = "MEASURE".equals(kind) ? "SUM" : null;
+
+                var binding = new ResolvedAnalyticalRequest.Binding(
+                        term,
+                        table.schema(),
+                        table.name(),
+                        col.name(),
+                        col.jdbcType(),
+                        kind,
+                        agg
+                );
+
+                if ("MEASURE".equals(kind)) {
+                    addUniqueBinding(measures, binding);
+                } else {
+                    addUniqueBinding(dimensions, binding);
+                }
+            }
+        }
+    }
+
+    private Optional<ResolvedAnalyticalRequest.Binding> findUniqueDimensionColumnBinding(
+            SchemaSnapshot snapshot,
+            Set<String> reachableTables,
+            List<ResolvedAnalyticalRequest.Binding> measures,
+            String singularToken
+    ) {
+        if (snapshot.tables() == null) {
+            return Optional.empty();
+        }
+        List<ResolvedAnalyticalRequest.Binding> matches = new ArrayList<>();
+        for (var table : snapshot.tables()) {
+            if (table.name() != null && !reachableTables.isEmpty()
+                    && !reachableTables.contains(table.name().toLowerCase(Locale.ROOT))) {
+                continue;
+            }
+            for (var col : table.columns()) {
+                String lowerCol = col.name().toLowerCase(Locale.ROOT);
+                if (lowerCol.equals("id") || lowerCol.endsWith("_id") || lowerCol.endsWith("_key")) {
+                    continue;
+                }
+                String type = col.jdbcType() == null ? "" : col.jdbcType().toLowerCase(Locale.ROOT);
+                if (type.matches(".*(int|numeric|decimal|double|float|real|money).*")) {
+                    continue;
+                }
+                boolean isMeasure = measures.stream().anyMatch(m ->
+                        Objects.equals(m.table(), table.name()) && Objects.equals(m.column(), col.name()));
+                if (isMeasure) {
+                    continue;
+                }
+                Set<String> colTokens = singularTokens(normalize(col.name()));
+                if (colTokens.contains(singularToken)) {
+                    matches.add(new ResolvedAnalyticalRequest.Binding(
+                            col.name().replace('_', ' ').trim(),
+                            table.schema(),
+                            table.name(),
+                            col.name(),
+                            col.jdbcType(),
+                            "DIMENSION",
+                            null
+                    ));
+                }
+            }
+        }
+        return matches.size() == 1 ? Optional.of(matches.get(0)) : Optional.empty();
+    }
+
+    private Set<String> reachableTables(SchemaSnapshot snapshot, Set<String> seedTables) {
+        Set<String> reachable = new LinkedHashSet<>(seedTables);
+        if (snapshot.foreignKeys() != null) {
+            for (var fk : snapshot.foreignKeys()) {
+                String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
+                String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
+                if (seedTables.contains(src) && !tgt.isBlank()) {
+                    reachable.add(tgt);
+                }
+                if (seedTables.contains(tgt) && !src.isBlank()) {
+                    reachable.add(src);
+                }
+            }
+        }
+        return reachable;
+    }
+
     private SemanticDefinitionRepository.Definition disambiguateByForeignKey(
             SchemaSnapshot snapshot,
             Set<String> measureTables,
@@ -292,15 +401,7 @@ public class GenericSemanticResolutionService {
             return null;
         }
 
-        Set<String> reachableTables = new LinkedHashSet<>(measureTables);
-        for (var fk : snapshot.foreignKeys()) {
-            String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
-            String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
-            if (measureTables.contains(src) && !tgt.isBlank()) {
-                reachableTables.add(tgt);
-            }
-        }
-
+        Set<String> reachableTables = reachableTables(snapshot, measureTables);
         List<SemanticDefinitionRepository.Definition> directlyConnected = new ArrayList<>();
         for (var cand : candidates) {
             String candTable = cand.table() == null ? "" : cand.table().toLowerCase(Locale.ROOT);

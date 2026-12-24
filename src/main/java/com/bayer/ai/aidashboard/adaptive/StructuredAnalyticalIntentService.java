@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
@@ -16,7 +18,28 @@ public class StructuredAnalyticalIntentService {
 
     private static final Set<String> TIME_WORDS = Set.of(
             "time", "date", "month", "monthly", "year", "yearly",
-            "quarter", "quarterly", "week", "weekly", "day", "daily", "period"
+            "quarter", "quarterly", "week", "weekly", "day", "daily", "period", "timestamp"
+    );
+
+    private static final Set<String> COMPLEX_INTENT_HINTS = Set.of(
+            "top", "bottom", "rank", "ranking", "filter", "where", "only",
+            "exclude", "without", "between", "since", "before", "after",
+            "month", "monthly", "year", "yearly", "quarter", "quarterly",
+            "week", "weekly", "day", "daily", "trend", "over time", "sort", "order"
+    );
+
+    private static final Set<String> ALLOWED_OPERATORS = Set.of(
+            "EQ", "NE", "GT", "GE", "LT", "LE", "IN"
+    );
+
+    private static final Set<String> ALLOWED_GRANULARITIES = Set.of(
+            "DAY", "WEEK", "MONTH", "QUARTER", "YEAR", "NONE"
+    );
+
+    private static final Pattern EXPLICIT_TIME_REQUEST_PATTERN = Pattern.compile(
+            "(?i)\\b(by\\s+(day|daily|week|weekly|month|monthly|quarter|quarterly|year|yearly)|"
+                    + "(day|daily|week|weekly|month|monthly|quarter|quarterly|year|yearly)\\s+(sales|revenue|trend|trends|breakdown)|"
+                    + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
     );
 
     private final ChatClient chatClient;
@@ -24,13 +47,16 @@ public class StructuredAnalyticalIntentService {
     private final SchemaKnowledgeService knowledge;
     private final SemanticDefinitionRepository definitions;
 
-    public ResolvedAnalyticalRequest enrich(ResolvedAnalyticalRequest base) {
+    @Value("${dashboard.adaptive.intent-enrichment.skip-when-resolved:false}")
+    private boolean skipWhenResolved;
 
+    public ResolvedAnalyticalRequest enrich(ResolvedAnalyticalRequest base) {
         Objects.requireNonNull(base, "Resolved request cannot be null");
 
         if (base.needsClarification()) {
-            log.info("Skipping structured intent enrichment because base request already requires clarification. connection={}",
-                    base.connectionId());
+            return base;
+        }
+        if (shouldFastPath(base)) {
             return base;
         }
 
@@ -38,27 +64,22 @@ public class StructuredAnalyticalIntentService {
         List<String> knownDimensionTerms = new ArrayList<>();
         List<String> knownMeasureTerms = new ArrayList<>();
 
-        for (var binding : enrichedDimensions) {
-            if (binding.businessTerm() != null && !binding.businessTerm().isBlank()) {
-                knownDimensionTerms.add(binding.businessTerm());
-            }
+        for (var b : enrichedDimensions) {
+            if (b.businessTerm() != null && !b.businessTerm().isBlank()) knownDimensionTerms.add(b.businessTerm());
         }
-        for (var binding : base.measures()) {
-            if (binding.businessTerm() != null && !binding.businessTerm().isBlank()) {
-                knownMeasureTerms.add(binding.businessTerm());
-            }
+        for (var b : base.measures()) {
+            if (b.businessTerm() != null && !b.businessTerm().isBlank()) knownMeasureTerms.add(b.businessTerm());
         }
-        for (var calculation : base.calculations()) {
-            if (calculation.businessTerm() != null && !calculation.businessTerm().isBlank()) {
-                knownMeasureTerms.add(calculation.businessTerm());
-            }
+        for (var c : base.calculations()) {
+            if (c.businessTerm() != null && !c.businessTerm().isBlank()) knownMeasureTerms.add(c.businessTerm());
         }
 
         log.info("Enriching structured analytical intent. connection={}, dimensions={}, measures={}, question='{}'",
                 base.connectionId(), knownDimensionTerms, knownMeasureTerms, base.originalQuestion());
 
+        String response = null;
         try {
-            String response = chatClient.prompt()
+            response = chatClient.prompt()
                     .system("""
                             Extract structured analytical requirements from the question.
 
@@ -69,7 +90,6 @@ public class StructuredAnalyticalIntentService {
                             %s
 
                             Return exactly one valid JSON object:
-
                             {
                               "filters": [],
                               "timeRequirements": [],
@@ -78,65 +98,14 @@ public class StructuredAnalyticalIntentService {
                               "sorting": []
                             }
 
-                            Supported structures:
-
-                            filters:
-                            [
-                              {
-                                "dimensionTerm": "business term",
-                                "operator": "EQ",
-                                "literal": "value"
-                              }
-                            ]
-
-                            timeRequirements:
-                            [
-                              {
-                                "dimensionTerm": "business term",
-                                "granularity": "MONTH",
-                                "startInclusive": null,
-                                "endExclusive": null
-                              }
-                            ]
-
-                            rankings:
-                            [
-                              {
-                                "measureTerm": "business term",
-                                "direction": "DESC",
-                                "partitionTerms": [],
-                                "topN": null
-                              }
-                            ]
-
-                            aggregationGrain:
-                            ["business dimension term"]
-
-                            sorting:
-                            [
-                              {
-                                "conceptTerm": "business term",
-                                "direction": "DESC"
-                              }
-                            ]
-
-                            Allowed operators:
-                            EQ, NE, GT, GE, LT, LE, IN
-
-                            Allowed granularities:
-                            DAY, WEEK, MONTH, QUARTER, YEAR, NONE
-
-                            Allowed directions:
-                            ASC, DESC
-
-                            Important rules:
-- Return all five keys.
-- Use empty arrays when a requirement is absent.
-- Do not invent filters, rankings, dates or sorting.
-- Every dimensionTerm, measureTerm, partitionTerm, aggregationGrain entry, and sorting conceptTerm MUST use an exact term from the approved lists above whenever a matching concept exists in those lists.
-- For monthly/daily/yearly/time trends, set timeRequirements granularity (e.g. MONTH) and set dimensionTerm to the matching approved date/time dimension term from the approved list above.
-- Use null for unspecified dates and topN.
-- Do not include explanations or Markdown.
+                            Rules:
+                            - Return all five keys. Use empty arrays when absent.
+                            - Do not invent filters, rankings, dates, or sorting.
+                            - Use exact terms from the approved lists above when available.
+                            - For "top N <entity> by <measure>", put <entity> in aggregationGrain and leave partitionTerms EMPTY ([]).
+                            - Only add timeRequirements when the question asks for a time trend, breakdown, or period filter.
+                            - Always use "ASC" or "DESC" for direction fields (never null).
+                            - Return JSON only, no Markdown.
                             """.formatted(
                             knownDimensionTerms.isEmpty() ? "(none provided)" : String.join(", ", knownDimensionTerms),
                             knownMeasureTerms.isEmpty() ? "(none provided)" : String.join(", ", knownMeasureTerms)
@@ -145,543 +114,520 @@ public class StructuredAnalyticalIntentService {
                     .call()
                     .content();
 
-            log.debug("Structured intent raw LLM response for connection={}: {}",
-                    base.connectionId(), response);
-
             if (response == null || response.isBlank()) {
-                throw new IllegalArgumentException(
-                        "LLM returned an empty analytical intent response"
-                );
+                throw new IllegalArgumentException("LLM returned an empty analytical intent response");
             }
 
             JsonNode root = mapper.readTree(cleanJson(response));
             if (root == null || !root.isObject()) {
-                throw new IllegalArgumentException(
-                        "Analytical intent must be a JSON object"
-                );
+                throw new IllegalArgumentException("Analytical intent must be a JSON object");
             }
 
-            List<ResolvedAnalyticalRequest.FilterRequirement> filters = new ArrayList<>();
-            for (JsonNode node : array(root, "filters")) {
-                String operator = required(node, "operator").toUpperCase(Locale.ROOT);
-                allowed(operator, "EQ", "NE", "GT", "GE", "LT", "LE", "IN");
-                filters.add(new ResolvedAnalyticalRequest.FilterRequirement(
-                        required(node, "dimensionTerm"),
-                        operator,
-                        required(node, "literal")
-                ));
-            }
-
-            List<ResolvedAnalyticalRequest.TimeRequirement> times = new ArrayList<>();
-            for (JsonNode node : array(root, "timeRequirements")) {
-                String granularity = required(node, "granularity").toUpperCase(Locale.ROOT);
-                allowed(granularity, "DAY", "WEEK", "MONTH", "QUARTER", "YEAR", "NONE");
-                times.add(new ResolvedAnalyticalRequest.TimeRequirement(
-                        required(node, "dimensionTerm"),
-                        granularity,
-                        optional(node, "startInclusive"),
-                        optional(node, "endExclusive")
-                ));
-            }
-
-            List<ResolvedAnalyticalRequest.RankingRequirement> rankings = new ArrayList<>();
-            for (JsonNode node : array(root, "rankings")) {
-                String direction = required(node, "direction").toUpperCase(Locale.ROOT);
-                allowed(direction, "ASC", "DESC");
-
-                List<String> partitions = new ArrayList<>();
-                for (JsonNode partition : array(node, "partitionTerms")) {
-                    if (!partition.isTextual() || partition.asText().isBlank()) {
-                        throw new IllegalArgumentException("Invalid ranking partition term");
-                    }
-                    partitions.add(partition.asText());
-                }
-
-                JsonNode topNode = node.get("topN");
-                Integer topN = null;
-                if (topNode != null && !topNode.isNull()) {
-                    if (!topNode.isIntegralNumber() || !topNode.canConvertToInt()) {
-                        throw new IllegalArgumentException("topN must be an integer");
-                    }
-                    topN = topNode.intValue();
-                    if (topN < 1 || topN > 10000) {
-                        throw new IllegalArgumentException("topN must be between 1 and 10000");
-                    }
-                }
-
-                rankings.add(new ResolvedAnalyticalRequest.RankingRequirement(
-                        required(node, "measureTerm"),
-                        direction,
-                        partitions,
-                        topN
-                ));
-            }
-
-            List<String> grain = new ArrayList<>();
-            for (JsonNode node : array(root, "aggregationGrain")) {
-                if (!node.isTextual() || node.asText().isBlank()) {
-                    throw new IllegalArgumentException("Invalid aggregation grain");
-                }
-                grain.add(node.asText());
-            }
-
-            List<ResolvedAnalyticalRequest.SortRequirement> sorting = new ArrayList<>();
-            for (JsonNode node : array(root, "sorting")) {
-                String direction = required(node, "direction").toUpperCase(Locale.ROOT);
-                allowed(direction, "ASC", "DESC");
-                sorting.add(new ResolvedAnalyticalRequest.SortRequirement(
-                        required(node, "conceptTerm"),
-                        direction
-                ));
-            }
+            List<ResolvedAnalyticalRequest.FilterRequirement> filters = parseFilters(root);
+            List<ResolvedAnalyticalRequest.TimeRequirement> times = parseTimes(root);
+            List<String> grain = parseGrain(root);
+            List<ResolvedAnalyticalRequest.RankingRequirement> rankings = parseRankings(root, grain);
+            List<ResolvedAnalyticalRequest.SortRequirement> sorting = parseSorting(root);
 
             Set<String> dimensions = new LinkedHashSet<>();
             Set<String> measures = new LinkedHashSet<>();
-
-            for (var binding : enrichedDimensions) {
-                String norm = normalize(binding.businessTerm());
+            for (var b : enrichedDimensions) {
+                String norm = normalize(b.businessTerm());
                 if (!norm.isBlank()) dimensions.add(norm);
             }
-            for (var binding : base.measures()) {
-                String norm = normalize(binding.businessTerm());
+            for (var b : base.measures()) {
+                String norm = normalize(b.businessTerm());
                 if (!norm.isBlank()) measures.add(norm);
             }
-            for (var calculation : base.calculations()) {
-                String norm = normalize(calculation.businessTerm());
+            for (var c : base.calculations()) {
+                String norm = normalize(c.businessTerm());
                 if (!norm.isBlank()) measures.add(norm);
             }
 
-            Set<String> allKnown = new LinkedHashSet<>();
-            allKnown.addAll(dimensions);
+            Set<String> allKnown = new LinkedHashSet<>(dimensions);
             allKnown.addAll(measures);
-
             List<String> missing = new ArrayList<>(base.unresolvedConcepts());
             Set<String> resolvedTemporalTerms = new LinkedHashSet<>();
 
             List<ResolvedAnalyticalRequest.FilterRequirement> resolvedFilters = new ArrayList<>();
-            for (var filter : filters) {
-                String matched = resolveTerm(dimensions, filter.dimensionTerm());
-                if (matched == null) {
-                    ResolvedAnalyticalRequest.Binding fallbackBinding =
-                            resolveFilterDimensionFromCatalogOrSnapshot(base, filter.dimensionTerm());
-                    if (fallbackBinding != null) {
-                        enrichedDimensions.add(fallbackBinding);
-                        String normTerm = normalize(fallbackBinding.businessTerm());
-                        dimensions.add(normTerm);
-                        allKnown.add(normTerm);
-                        matched = normTerm;
-                        log.info("Auto-bound filter dimension '{}' -> {}.{} ({})",
-                                filter.dimensionTerm(), fallbackBinding.table(),
-                                fallbackBinding.column(), fallbackBinding.businessTerm());
-                    }
-                }
-                if (matched == null) {
-                    log.warn("Unbound filter dimension '{}'", filter.dimensionTerm());
-                    missing.add("Unbound concept: " + filter.dimensionTerm());
-                } else {
-                    resolvedFilters.add(new ResolvedAnalyticalRequest.FilterRequirement(
-                            matched, filter.operator(), filter.literal()
-                    ));
-                }
+            for (var f : filters) {
+                String matched = resolveDimensionTerm(base, f.dimensionTerm(), enrichedDimensions, dimensions, allKnown);
+                if (matched == null) missing.add("Unbound concept: " + f.dimensionTerm());
+                else resolvedFilters.add(new ResolvedAnalyticalRequest.FilterRequirement(matched, f.operator(), f.literal()));
             }
 
             List<ResolvedAnalyticalRequest.TimeRequirement> resolvedTimes = new ArrayList<>();
-            for (var time : times) {
-                String matched = resolveTerm(dimensions, time.dimensionTerm());
-                if (matched == null && isTemporalWord(time.dimensionTerm())) {
-                    matched = normalize(time.dimensionTerm());
+            for (var t : times) {
+                String matched = resolveTerm(dimensions, t.dimensionTerm());
+                if (matched == null && isTemporalWord(t.dimensionTerm())) {
+                    matched = normalize(t.dimensionTerm());
                     resolvedTemporalTerms.add(matched);
-                    log.info("Accepting temporal requirement '{}' with granularity={} as time dimension",
-                            matched, time.granularity());
+                    ensureTemporalDimensionBinding(base, t, enrichedDimensions, dimensions, allKnown);
                 }
-                if (matched == null) {
-                    log.warn("Unbound time dimension '{}'", time.dimensionTerm());
-                    missing.add("Unbound concept: " + time.dimensionTerm());
-                } else {
-                    resolvedTimes.add(new ResolvedAnalyticalRequest.TimeRequirement(
-                            matched, time.granularity(), time.startInclusive(), time.endExclusive()
-                    ));
-                }
+                if (matched == null) missing.add("Unbound concept: " + t.dimensionTerm());
+                else resolvedTimes.add(new ResolvedAnalyticalRequest.TimeRequirement(matched, t.granularity(), t.startInclusive(), t.endExclusive()));
+            }
+
+            if (resolvedTimes.isEmpty() && asksForTimeBreakdown(base.originalQuestion())) {
+                String gran = inferGranularityFromQuestion(base.originalQuestion());
+                String term = "NONE".equals(gran) ? "time" : "time." + gran.toLowerCase(Locale.ROOT);
+                ResolvedAnalyticalRequest.TimeRequirement inferred =
+                        new ResolvedAnalyticalRequest.TimeRequirement(term, gran, null, null);
+                resolvedTimes.add(inferred);
+                resolvedTemporalTerms.add(normalize(term));
+                ensureTemporalDimensionBinding(base, inferred, enrichedDimensions, dimensions, allKnown);
             }
 
             List<ResolvedAnalyticalRequest.RankingRequirement> resolvedRankings = new ArrayList<>();
-            for (var ranking : rankings) {
-                String matchedMeasure = resolveTerm(measures, ranking.measureTerm());
-                if (matchedMeasure == null) {
-                    log.warn("Unbound ranking measure '{}'", ranking.measureTerm());
-                    missing.add("Unbound concept: " + ranking.measureTerm());
-                }
+            for (var r : rankings) {
+                String matchedMeasure = resolveTerm(measures, r.measureTerm());
+                if (matchedMeasure == null) missing.add("Unbound concept: " + r.measureTerm());
                 List<String> resolvedPartitions = new ArrayList<>();
-                for (String partition : ranking.partitionTerms()) {
-                    String matchedPart = resolveTerm(dimensions, partition);
-                    if (matchedPart == null) {
-                        log.warn("Unbound ranking partition '{}'", partition);
-                        missing.add("Unbound concept: " + partition);
-                    } else {
-                        resolvedPartitions.add(matchedPart);
-                    }
+                for (String p : r.partitionTerms()) {
+                    String matchedPart = resolveDimensionTerm(base, p, enrichedDimensions, dimensions, allKnown);
+                    if (matchedPart == null) missing.add("Unbound concept: " + p);
+                    else resolvedPartitions.add(matchedPart);
                 }
                 resolvedRankings.add(new ResolvedAnalyticalRequest.RankingRequirement(
-                        matchedMeasure != null ? matchedMeasure : ranking.measureTerm(),
-                        ranking.direction(),
-                        resolvedPartitions,
-                        ranking.topN()
+                        matchedMeasure != null ? matchedMeasure : r.measureTerm(), r.direction(), resolvedPartitions, r.topN()
                 ));
             }
 
             List<String> resolvedGrain = new ArrayList<>();
             for (String term : grain) {
                 String matched = resolveTerm(dimensions, term);
-                if (matched == null && isTemporalWord(term) && resolvedTemporalTerms.contains(normalize(term))) {
+                if (matched == null && isTemporalWord(term)) {
                     matched = normalize(term);
+                    resolvedTemporalTerms.add(matched);
+                    ensureTemporalDimensionBinding(
+                            base,
+                            new ResolvedAnalyticalRequest.TimeRequirement(term, inferGranularityFromQuestion(base.originalQuestion()), null, null),
+                            enrichedDimensions, dimensions, allKnown
+                    );
                 }
                 if (matched == null) {
-                    log.warn("Unbound aggregation grain term '{}'", term);
-                    missing.add("Unbound concept: " + term);
-                } else {
-                    resolvedGrain.add(matched);
+                    matched = resolveDimensionTerm(base, term, enrichedDimensions, dimensions, allKnown);
                 }
+                if (matched == null) missing.add("Unbound concept: " + term);
+                else resolvedGrain.add(matched);
             }
 
             Set<String> sortableTerms = new LinkedHashSet<>(allKnown);
             sortableTerms.addAll(resolvedTemporalTerms);
 
             List<ResolvedAnalyticalRequest.SortRequirement> resolvedSorting = new ArrayList<>();
-            for (var sort : sorting) {
-                String matched = resolveTerm(sortableTerms, sort.conceptTerm());
-                if (matched == null && isTemporalWord(sort.conceptTerm()) && !resolvedTemporalTerms.isEmpty()) {
+            for (var s : sorting) {
+                String matched = resolveTerm(sortableTerms, s.conceptTerm());
+                if (matched == null && isTemporalWord(s.conceptTerm()) && !resolvedTemporalTerms.isEmpty()) {
                     matched = resolvedTemporalTerms.iterator().next();
                 }
-                if (matched == null) {
-                    log.warn("Unbound sort concept '{}'", sort.conceptTerm());
-                    missing.add("Unbound sort concept: " + sort.conceptTerm());
-                } else {
-                    resolvedSorting.add(new ResolvedAnalyticalRequest.SortRequirement(
-                            matched, sort.direction()
-                    ));
-                }
+                if (matched == null) missing.add("Unbound sort concept: " + s.conceptTerm());
+                else resolvedSorting.add(new ResolvedAnalyticalRequest.SortRequirement(matched, s.direction()));
             }
 
-            if (!missing.isEmpty()) {
-                log.warn("Structured analytical intent incomplete for connection={}: {}",
-                        base.connectionId(), missing);
-                return new ResolvedAnalyticalRequest(
-                        base.connectionId(),
-                        base.schemaFingerprint(),
-                        base.originalQuestion(),
-                        enrichedDimensions,
-                        base.measures(),
-                        base.calculations(),
-                        missing,
-                        true,
-                        "Unresolved analytical requirements: "
-                                + String.join("; ", missing),
-                        resolvedFilters,
-                        resolvedTimes,
-                        resolvedRankings,
-                        resolvedGrain,
-                        resolvedSorting
-                );
-            }
-
-            log.info("Structured analytical intent resolved for connection={}: grain={}, times={}, filters={}, rankings={}, sorting={}",
-                    base.connectionId(), resolvedGrain, resolvedTimes, resolvedFilters, resolvedRankings, resolvedSorting);
-
+            List<String> uniqueMissing = new ArrayList<>(new LinkedHashSet<>(missing));
+            boolean needsClarification = !uniqueMissing.isEmpty();
             return new ResolvedAnalyticalRequest(
-                    base.connectionId(),
-                    base.schemaFingerprint(),
-                    base.originalQuestion(),
-                    enrichedDimensions,
-                    base.measures(),
-                    base.calculations(),
-                    List.of(),
-                    false,
-                    null,
-                    resolvedFilters,
-                    resolvedTimes,
-                    resolvedRankings,
-                    resolvedGrain,
-                    resolvedSorting
+                    base.connectionId(), base.schemaFingerprint(), base.originalQuestion(),
+                    enrichedDimensions, base.measures(), base.calculations(), uniqueMissing, needsClarification,
+                    needsClarification ? "Unresolved analytical requirements: " + String.join("; ", uniqueMissing) : null,
+                    resolvedFilters, resolvedTimes, resolvedRankings, resolvedGrain, resolvedSorting
             );
-
         } catch (Exception ex) {
-
-            log.error(
-                    "Structured analytical intent extraction failed: {}: {}",
-                    ex.getClass().getName(),
-                    ex.getMessage(),
-                    ex
-            );
-
+            log.warn("Structured analytical intent extraction failed: {}: {} | rawResponse={}",
+                    ex.getClass().getSimpleName(), ex.getMessage(), response);
             return new ResolvedAnalyticalRequest(
-                    base.connectionId(),
-                    base.schemaFingerprint(),
-                    base.originalQuestion(),
-                    enrichedDimensions,
-                    base.measures(),
-                    base.calculations(),
-                    List.of(
-                            "Intent extraction failed: "
-                                    + ex.getClass().getSimpleName()
-                                    + ": " + ex.getMessage()
-                    ),
-                    true,
+                    base.connectionId(), base.schemaFingerprint(), base.originalQuestion(),
+                    enrichedDimensions, base.measures(), base.calculations(),
+                    List.of("Intent extraction failed: " + ex.getMessage()), true,
                     "Unable to verify all analytical requirements"
             );
         }
     }
 
-    private ResolvedAnalyticalRequest.Binding resolveFilterDimensionFromCatalogOrSnapshot(
+    private String resolveDimensionTerm(
             ResolvedAnalyticalRequest base,
-            String candidateTerm
+            String candidateTerm,
+            List<ResolvedAnalyticalRequest.Binding> enrichedDimensions,
+            Set<String> dimensions,
+            Set<String> allKnown
     ) {
-        if (knowledge == null || definitions == null) {
-            return null;
+        String matched = resolveTerm(dimensions, candidateTerm);
+        if (matched != null) {
+            return matched;
         }
-        SchemaSnapshot snapshot = knowledge.current(base.connectionId());
-        if (snapshot == null) {
-            return null;
+        ResolvedAnalyticalRequest.Binding fallback = resolveDimensionFromCatalogOrSnapshot(base, candidateTerm);
+        if (fallback != null) {
+            addDimensionBinding(fallback, enrichedDimensions, dimensions, allKnown);
+            return normalize(fallback.businessTerm());
         }
-
-        Set<String> measureTables = new LinkedHashSet<>();
-        for (var m : base.measures()) {
-            if (m.table() != null) {
-                measureTables.add(m.table().toLowerCase(Locale.ROOT));
-            }
-        }
-        Set<String> reachableTables = new LinkedHashSet<>(measureTables);
-        if (snapshot.foreignKeys() != null) {
-            for (var fk : snapshot.foreignKeys()) {
-                String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
-                String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
-                if (measureTables.contains(src) && !tgt.isBlank()) {
-                    reachableTables.add(tgt);
-                }
-            }
-        }
-
-        Set<String> candidateTokens = singularTokens(normalize(candidateTerm));
-        if (candidateTokens.isEmpty()) {
-            return null;
-        }
-
-        List<SemanticDefinitionRepository.Definition> approved =
-                definitions.approved(base.connectionId(), base.schemaFingerprint());
-        if (approved != null) {
-            List<SemanticDefinitionRepository.Definition> matchingDefs = new ArrayList<>();
-            for (var def : approved) {
-                if (!"DIMENSION".equalsIgnoreCase(def.kind())) {
-                    continue;
-                }
-                Set<String> termTokens = singularTokens(normalize(def.term()));
-                Set<String> colTokens = singularTokens(normalize(def.column()));
-                if (termTokens.containsAll(candidateTokens) || colTokens.containsAll(candidateTokens)) {
-                    matchingDefs.add(def);
-                }
-            }
-            SemanticDefinitionRepository.Definition chosen = pickConnectedDefinition(matchingDefs, reachableTables);
-            if (chosen != null) {
-                String jdbcType = findJdbcType(snapshot, chosen.schema(), chosen.table(), chosen.column());
-                return new ResolvedAnalyticalRequest.Binding(
-                        chosen.term(), chosen.schema(), chosen.table(), chosen.column(),
-                        jdbcType, "DIMENSION", chosen.aggregation()
-                );
-            }
-        }
-
-        if (snapshot.tables() != null) {
-            List<ResolvedAnalyticalRequest.Binding> colCandidates = new ArrayList<>();
-            for (var table : snapshot.tables()) {
-                for (var col : table.columns()) {
-                    String lowerCol = col.name().toLowerCase(Locale.ROOT);
-                    if (lowerCol.equals("id") || lowerCol.endsWith("_id") || lowerCol.endsWith("_key")) {
-                        continue;
-                    }
-                    Set<String> colTokens = singularTokens(normalize(col.name()));
-                    if (colTokens.containsAll(candidateTokens)) {
-                        colCandidates.add(new ResolvedAnalyticalRequest.Binding(
-                                col.name().replace('_', ' ').trim(),
-                                table.schema(), table.name(), col.name(),
-                                col.jdbcType(), "DIMENSION", null
-                        ));
-                    }
-                }
-            }
-            if (colCandidates.size() == 1) {
-                return colCandidates.get(0);
-            }
-            List<ResolvedAnalyticalRequest.Binding> connected = colCandidates.stream()
-                    .filter(b -> b.table() != null && reachableTables.contains(b.table().toLowerCase(Locale.ROOT)))
-                    .toList();
-            if (connected.size() == 1) {
-                return connected.get(0);
-            }
-        }
-
         return null;
     }
 
-    private SemanticDefinitionRepository.Definition pickConnectedDefinition(
-            List<SemanticDefinitionRepository.Definition> matchingDefs,
-            Set<String> reachableTables
-    ) {
-        if (matchingDefs.isEmpty()) {
-            return null;
+    private List<ResolvedAnalyticalRequest.FilterRequirement> parseFilters(JsonNode root) {
+        List<ResolvedAnalyticalRequest.FilterRequirement> filters = new ArrayList<>();
+        for (JsonNode node : array(root, "filters")) {
+            if (node == null || !node.isObject()) continue;
+            String dimTerm = firstNonBlankText(node, "dimensionTerm", "dimension", "field");
+            String operator = optionalText(node, "operator");
+            String literal = optionalText(node, "literal");
+            if (dimTerm == null || operator == null || literal == null) continue;
+            String opUpper = operator.toUpperCase(Locale.ROOT);
+            if (!ALLOWED_OPERATORS.contains(opUpper)) continue;
+            filters.add(new ResolvedAnalyticalRequest.FilterRequirement(dimTerm, opUpper, literal));
         }
-        if (matchingDefs.size() == 1) {
-            return matchingDefs.get(0);
-        }
-        List<SemanticDefinitionRepository.Definition> connected = matchingDefs.stream()
-                .filter(d -> d.table() != null && reachableTables.contains(d.table().toLowerCase(Locale.ROOT)))
-                .toList();
-        return connected.size() == 1 ? connected.get(0) : null;
+        return filters;
     }
 
-    private String findJdbcType(SchemaSnapshot snapshot, String schema, String tableName, String colName) {
-        if (snapshot.tables() == null) {
-            return "VARCHAR";
+    private List<ResolvedAnalyticalRequest.TimeRequirement> parseTimes(JsonNode root) {
+        List<ResolvedAnalyticalRequest.TimeRequirement> times = new ArrayList<>();
+        for (JsonNode node : array(root, "timeRequirements")) {
+            if (node == null || !node.isObject()) continue;
+            String dimTerm = firstNonBlankText(node, "dimensionTerm", "dimension", "field");
+            String granularity = optionalText(node, "granularity");
+            if (dimTerm == null && granularity == null) continue;
+            String granUpper = granularity == null ? "NONE" : granularity.toUpperCase(Locale.ROOT);
+            if (!ALLOWED_GRANULARITIES.contains(granUpper)) granUpper = "NONE";
+            String effectiveTerm = (dimTerm != null && !dimTerm.isBlank())
+                    ? dimTerm
+                    : ("NONE".equals(granUpper) ? "time" : "time." + granUpper.toLowerCase(Locale.ROOT));
+            times.add(new ResolvedAnalyticalRequest.TimeRequirement(
+                    effectiveTerm, granUpper, optionalText(node, "startInclusive"), optionalText(node, "endExclusive")
+            ));
         }
-        return snapshot.tables().stream()
-                .filter(t -> Objects.equals(t.schema(), schema) && Objects.equals(t.name(), tableName))
-                .flatMap(t -> t.columns().stream())
-                .filter(c -> Objects.equals(c.name(), colName))
-                .map(SchemaSnapshot.ColumnInfo::jdbcType)
-                .findFirst()
-                .orElse("VARCHAR");
+        return times;
+    }
+
+    private List<String> parseGrain(JsonNode root) {
+        List<String> grain = new ArrayList<>();
+        for (JsonNode node : array(root, "aggregationGrain")) {
+            if (node != null && node.isTextual() && !node.asText().isBlank()) {
+                grain.add(node.asText().trim());
+            }
+        }
+        return grain;
+    }
+
+    private List<ResolvedAnalyticalRequest.RankingRequirement> parseRankings(JsonNode root, List<String> grain) {
+        List<ResolvedAnalyticalRequest.RankingRequirement> rankings = new ArrayList<>();
+        for (JsonNode node : array(root, "rankings")) {
+            if (node == null || !node.isObject()) continue;
+            String measureTerm = firstNonBlankText(node, "measureTerm", "measure", "metric");
+            if (measureTerm == null) continue;
+            String direction = normalizeDirection(optionalText(node, "direction"));
+            String inlineGrain = optionalText(node, "aggregationGrain");
+            if (inlineGrain != null && grain.isEmpty()) grain.add(inlineGrain);
+            List<String> partitions = new ArrayList<>();
+            for (JsonNode partition : array(node, "partitionTerms")) {
+                if (partition != null && partition.isTextual() && !partition.asText().isBlank()) {
+                    partitions.add(partition.asText().trim());
+                }
+            }
+            rankings.add(new ResolvedAnalyticalRequest.RankingRequirement(
+                    measureTerm, direction, partitions, parseTopN(node.get("topN"))
+            ));
+        }
+        return rankings;
+    }
+
+    private List<ResolvedAnalyticalRequest.SortRequirement> parseSorting(JsonNode root) {
+        List<ResolvedAnalyticalRequest.SortRequirement> sorting = new ArrayList<>();
+        for (JsonNode node : array(root, "sorting")) {
+            if (node == null || !node.isObject()) continue;
+            String conceptTerm = firstNonBlankText(node, "conceptTerm", "measureTerm", "dimensionTerm", "field");
+            if (conceptTerm == null) continue;
+            sorting.add(new ResolvedAnalyticalRequest.SortRequirement(
+                    conceptTerm, normalizeDirection(optionalText(node, "direction"))
+            ));
+        }
+        return sorting;
+    }
+
+    private void ensureTemporalDimensionBinding(
+            ResolvedAnalyticalRequest base,
+            ResolvedAnalyticalRequest.TimeRequirement timeReq,
+            List<ResolvedAnalyticalRequest.Binding> enrichedDimensions,
+            Set<String> dimensions,
+            Set<String> allKnown
+    ) {
+        String term = timeReq.dimensionTerm();
+        if (term == null || term.isBlank()) return;
+        String normTerm = normalize(term);
+        if (dimensions.contains(normTerm)) return;
+
+        SchemaSnapshot snapshot = knowledge == null ? null : knowledge.current(base.connectionId());
+        Set<String> candidateTables = collectReachableTables(base, snapshot);
+
+        String schema = null;
+        String table = null;
+        String column = null;
+        String jdbcType = "DATE";
+
+        if (snapshot != null && snapshot.tables() != null) {
+            for (var t : snapshot.tables()) {
+                if (t.name() == null || (!candidateTables.isEmpty() && !candidateTables.contains(t.name().toLowerCase(Locale.ROOT)))) {
+                    continue;
+                }
+                for (var c : t.columns()) {
+                    String colLower = c.name() == null ? "" : c.name().toLowerCase(Locale.ROOT);
+                    String typeLower = c.jdbcType() == null ? "" : c.jdbcType().toUpperCase(Locale.ROOT);
+                    if (typeLower.contains("DATE") || typeLower.contains("TIME") || colLower.endsWith("_date") || colLower.endsWith("_at")) {
+                        schema = t.schema();
+                        table = t.name();
+                        column = c.name();
+                        jdbcType = c.jdbcType();
+                        break;
+                    }
+                }
+                if (column != null) break;
+            }
+        }
+
+        addDimensionBinding(
+                new ResolvedAnalyticalRequest.Binding(
+                        term, schema, table, column, jdbcType, "TIME", timeReq.granularity()
+                ),
+                enrichedDimensions,
+                dimensions,
+                allKnown
+        );
+    }
+
+    private ResolvedAnalyticalRequest.Binding resolveDimensionFromCatalogOrSnapshot(
+            ResolvedAnalyticalRequest base,
+            String candidateTerm
+    ) {
+        if (knowledge == null) return null;
+        SchemaSnapshot snapshot = knowledge.current(base.connectionId());
+        if (snapshot == null) return null;
+
+        Set<String> candidateTokens = singularTokens(normalize(candidateTerm));
+        if (candidateTokens.isEmpty()) return null;
+
+        if (definitions != null) {
+            List<SemanticDefinitionRepository.Definition> approved =
+                    definitions.approved(base.connectionId(), base.schemaFingerprint());
+            if (approved != null) {
+                var matchingDefs = approved.stream()
+                        .filter(def -> "DIMENSION".equalsIgnoreCase(def.kind()))
+                        .filter(def -> singularTokens(normalize(def.term())).containsAll(candidateTokens)
+                                || singularTokens(normalize(def.column())).containsAll(candidateTokens))
+                        .toList();
+                if (matchingDefs.size() == 1) {
+                    var chosen = matchingDefs.get(0);
+                    return new ResolvedAnalyticalRequest.Binding(
+                            chosen.term(), chosen.schema(), chosen.table(), chosen.column(),
+                            "VARCHAR", "DIMENSION", chosen.aggregation()
+                    );
+                }
+            }
+        }
+
+        if (snapshot.tables() == null || snapshot.tables().isEmpty()) {
+            return null;
+        }
+
+        Set<String> reachableTables = collectReachableTables(base, snapshot);
+
+        SchemaSnapshot.TableInfo bestTable = null;
+        SchemaSnapshot.ColumnInfo bestCol = null;
+        int bestScore = 0;
+        boolean tie = false;
+
+        for (var table : snapshot.tables()) {
+            if (table.name() == null || table.columns() == null) continue;
+            String tableNorm = normalize(table.name());
+            Set<String> tableTokens = singularTokens(tableNorm);
+            boolean tableMatches = tableTokens.containsAll(candidateTokens)
+                    || candidateTokens.stream().anyMatch(tableTokens::contains);
+            boolean reachable = reachableTables.isEmpty() || reachableTables.contains(table.name().toLowerCase(Locale.ROOT));
+
+            for (var col : table.columns()) {
+                if (col.name() == null) continue;
+                String colNorm = normalize(col.name());
+                Set<String> colTokens = singularTokens(colNorm);
+                boolean colMatches = colTokens.containsAll(candidateTokens)
+                        || candidateTokens.stream().anyMatch(colTokens::contains);
+                if (!tableMatches && !colMatches) continue;
+
+                int score = (reachable ? 10 : 0)
+                        + (tableTokens.containsAll(candidateTokens) ? 5 : 0)
+                        + (colTokens.containsAll(candidateTokens) ? 5 : 0)
+                        + (colNorm.endsWith(" name") || colNorm.endsWith(" code") || colNorm.equals("name") ? 3 : 0)
+                        + (colNorm.endsWith(" id") ? 1 : 0);
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestTable = table;
+                    bestCol = col;
+                    tie = false;
+                } else if (score == bestScore && bestCol != null && !bestCol.name().equalsIgnoreCase(col.name())) {
+                    tie = true;
+                }
+            }
+        }
+
+        if (bestTable != null && bestCol != null && !tie) {
+            return new ResolvedAnalyticalRequest.Binding(
+                    candidateTerm.trim(),
+                    bestTable.schema(),
+                    bestTable.name(),
+                    bestCol.name(),
+                    bestCol.jdbcType() == null ? "VARCHAR" : bestCol.jdbcType(),
+                    "DIMENSION",
+                    null
+            );
+        }
+        return null;
+    }
+
+    private Set<String> collectReachableTables(ResolvedAnalyticalRequest base, SchemaSnapshot snapshot) {
+        Set<String> boundTables = new LinkedHashSet<>();
+        for (var m : base.measures()) {
+            if (m.table() != null && !m.table().isBlank()) boundTables.add(m.table().toLowerCase(Locale.ROOT));
+        }
+        for (var d : base.dimensions()) {
+            if (d.table() != null && !d.table().isBlank()) boundTables.add(d.table().toLowerCase(Locale.ROOT));
+        }
+        Set<String> reachable = new LinkedHashSet<>(boundTables);
+        if (snapshot != null && snapshot.foreignKeys() != null) {
+            for (var fk : snapshot.foreignKeys()) {
+                String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
+                String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
+                if (boundTables.contains(src) && !tgt.isBlank()) reachable.add(tgt);
+                if (boundTables.contains(tgt) && !src.isBlank()) reachable.add(src);
+            }
+        }
+        return reachable;
+    }
+
+    private boolean asksForTimeBreakdown(String question) {
+        return question != null && EXPLICIT_TIME_REQUEST_PATTERN.matcher(question).find();
+    }
+
+    private String inferGranularityFromQuestion(String question) {
+        if (question == null) return "NONE";
+        String q = question.toLowerCase(Locale.ROOT);
+        if (q.contains("daily") || q.contains("per day") || q.contains("by day")) return "DAY";
+        if (q.contains("weekly") || q.contains("per week") || q.contains("by week")) return "WEEK";
+        if (q.contains("monthly") || q.contains("per month") || q.contains("by month")) return "MONTH";
+        if (q.contains("quarterly") || q.contains("per quarter") || q.contains("by quarter")) return "QUARTER";
+        if (q.contains("yearly") || q.contains("annual") || q.contains("per year") || q.contains("by year")) return "YEAR";
+        return "NONE";
+    }
+
+    private Integer parseTopN(JsonNode topNode) {
+        if (topNode == null || topNode.isNull()) return null;
+        if (topNode.isIntegralNumber() && topNode.canConvertToInt()) {
+            int parsed = topNode.intValue();
+            return (parsed >= 1 && parsed <= 10000) ? parsed : null;
+        }
+        if (topNode.isTextual()) {
+            try {
+                int parsed = Integer.parseInt(topNode.asText().trim());
+                return (parsed >= 1 && parsed <= 10000) ? parsed : null;
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private String firstNonBlankText(JsonNode node, String... keys) {
+        for (String key : keys) {
+            String val = optionalText(node, key);
+            if (val != null) return val;
+        }
+        return null;
+    }
+
+    private boolean shouldFastPath(ResolvedAnalyticalRequest base) {
+        if (!skipWhenResolved || base.dimensions().isEmpty() || base.measures().isEmpty() || !base.unresolvedConcepts().isEmpty()) {
+            return false;
+        }
+        String q = base.originalQuestion() == null ? "" : base.originalQuestion().toLowerCase(Locale.ROOT);
+        for (String hint : COMPLEX_INTENT_HINTS) {
+            if (q.contains(hint)) return false;
+        }
+        return true;
+    }
+
+    private String normalizeDirection(String raw) {
+        if (raw == null || raw.isBlank()) return "DESC";
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        return ("ASC".equals(upper) || "DESC".equals(upper)) ? upper : "DESC";
+    }
+
+    private void addDimensionBinding(
+            ResolvedAnalyticalRequest.Binding binding,
+            List<ResolvedAnalyticalRequest.Binding> enrichedDimensions,
+            Set<String> dimensions,
+            Set<String> allKnown
+    ) {
+        boolean duplicate = enrichedDimensions.stream().anyMatch(existing ->
+                Objects.equals(existing.table(), binding.table()) && Objects.equals(existing.column(), binding.column()));
+        if (!duplicate) enrichedDimensions.add(binding);
+        String normTerm = normalize(binding.businessTerm());
+        if (!normTerm.isBlank()) {
+            dimensions.add(normTerm);
+            allKnown.add(normTerm);
+        }
     }
 
     private boolean isTemporalWord(String candidate) {
-        Set<String> tokens = singularTokens(normalize(candidate));
-        return tokens.stream().anyMatch(TIME_WORDS::contains);
+        return singularTokens(normalize(candidate)).stream().anyMatch(TIME_WORDS::contains);
     }
 
     private String resolveTerm(Set<String> knownNormalizedTerms, String candidate) {
         String norm = normalize(candidate);
-        if (norm.isBlank() || knownNormalizedTerms.isEmpty()) {
-            return null;
-        }
-        if (knownNormalizedTerms.contains(norm)) {
-            return norm;
-        }
-
+        if (norm.isBlank() || knownNormalizedTerms.isEmpty()) return null;
+        if (knownNormalizedTerms.contains(norm)) return norm;
         Set<String> candidateTokens = singularTokens(norm);
-        if (candidateTokens.isEmpty()) {
-            return null;
-        }
-
+        if (candidateTokens.isEmpty()) return null;
         String bestMatch = null;
         int bestScore = 0;
         for (String known : knownNormalizedTerms) {
             Set<String> knownTokens = singularTokens(known);
-            if (knownTokens.isEmpty()) {
-                continue;
-            }
             if (knownTokens.containsAll(candidateTokens) || candidateTokens.containsAll(knownTokens)) {
-                int overlap = 0;
-                for (String t : candidateTokens) {
-                    if (knownTokens.contains(t)) {
-                        overlap++;
-                    }
-                }
+                int overlap = (int) candidateTokens.stream().filter(knownTokens::contains).count();
                 if (overlap > bestScore) {
                     bestScore = overlap;
                     bestMatch = known;
                 }
             }
         }
-        if (bestMatch != null) {
-            log.debug("Matched candidate term '{}' -> '{}' via token containment", candidate, bestMatch);
-            return bestMatch;
-        }
-
-        boolean isTemporalCandidate = candidateTokens.stream().anyMatch(TIME_WORDS::contains);
-        if (isTemporalCandidate) {
-            List<String> temporalMatches = new ArrayList<>();
-            for (String known : knownNormalizedTerms) {
-                Set<String> knownTokens = singularTokens(known);
-                if (knownTokens.stream().anyMatch(TIME_WORDS::contains)) {
-                    temporalMatches.add(known);
-                }
-            }
-            if (temporalMatches.size() == 1) {
-                log.debug("Matched temporal candidate '{}' -> '{}' via unique temporal dimension",
-                        candidate, temporalMatches.get(0));
-                return temporalMatches.get(0);
-            }
-            if (temporalMatches.size() > 1) {
-                log.debug("Ambiguous temporal candidate '{}'; multiple temporal dimensions available: {}",
-                        candidate, temporalMatches);
-            }
-        }
-
-        log.debug("No match found for candidate term '{}' in known terms {}", candidate, knownNormalizedTerms);
-        return null;
+        return bestMatch;
     }
 
     private Set<String> singularTokens(String normalized) {
         Set<String> out = new LinkedHashSet<>();
         for (String raw : normalized.split("\\s+")) {
             if (raw.isBlank()) continue;
-            if (raw.endsWith("ies") && raw.length() > 4) {
-                out.add(raw.substring(0, raw.length() - 3) + "y");
-            } else if (raw.endsWith("s") && !raw.endsWith("ss") && raw.length() > 3) {
-                out.add(raw.substring(0, raw.length() - 1));
-            } else {
-                out.add(raw);
-            }
+            if (raw.endsWith("ies") && raw.length() > 4) out.add(raw.substring(0, raw.length() - 3) + "y");
+            else if (raw.endsWith("s") && !raw.endsWith("ss") && raw.length() > 3) out.add(raw.substring(0, raw.length() - 1));
+            else out.add(raw);
         }
         return out;
     }
 
     private String cleanJson(String response) {
-        String json = response.trim();
-        json = json.replaceFirst("(?is)^```(?:json)?\\s*", "");
-        json = json.replaceFirst("(?s)\\s*```$", "");
-        return json.trim();
+        return response.trim().replaceFirst("(?is)^```(?:json)?\\s*", "").replaceFirst("(?s)\\s*```$", "").trim();
     }
 
     private String normalize(String value) {
-        if (value == null) {
-            return "";
-        }
-        return value.toLowerCase(Locale.ROOT)
-                .replaceAll("[^a-z0-9]+", " ")
-                .trim();
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim();
     }
 
-    private void allowed(String value, String... choices) {
-        if (!List.of(choices).contains(value)) {
-            throw new IllegalArgumentException("Unsupported value: " + value);
-        }
-    }
-
-    private String required(JsonNode node, String key) {
+    private String optionalText(JsonNode node, String key) {
         JsonNode value = node.get(key);
-        if (value == null
-                || !value.isTextual()
-                || value.asText().isBlank()
-                || value.asText().length() > 200) {
-            throw new IllegalArgumentException("Invalid field: " + key);
-        }
-        return value.asText();
-    }
-
-    private String optional(JsonNode node, String key) {
-        JsonNode value = node.get(key);
-        if (value == null || value.isNull()) {
-            return null;
-        }
-        return required(node, key);
+        if (value == null || value.isNull() || !value.isTextual()) return null;
+        String text = value.asText().trim();
+        return text.isEmpty() ? null : text;
     }
 
     private JsonNode array(JsonNode node, String key) {
         JsonNode value = node.get(key);
-        if (value == null || value.isNull()) {
-            return mapper.createArrayNode();
-        }
-        if (!value.isArray() || value.size() > 30) {
-            throw new IllegalArgumentException("Invalid array: " + key);
-        }
+        if (value == null || value.isNull() || !value.isArray()) return mapper.createArrayNode();
         return value;
     }
 }

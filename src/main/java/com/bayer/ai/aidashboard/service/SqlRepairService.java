@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
+
 import java.util.*;
 
 @Service
@@ -21,6 +22,12 @@ public class SqlRepairService {
     private final JoinGraphService joinGraphService;
     private final SchemaGroundingService schemaGroundingService;
 
+    public static final class SqlRepairStalledException extends RuntimeException {
+        public SqlRepairStalledException(String message) {
+            super(message);
+        }
+    }
+
     public String repairSql(String sql) {
         List<String> errors = new ArrayList<>();
         ValidationResult a = sqlScopeValidator.validate(sql), b = sqlMetadataValidator.validate(sql);
@@ -28,33 +35,48 @@ public class SqlRepairService {
         if (!b.isValid()) errors.addAll(b.getErrors());
         return errors.isEmpty() ? sql : repairSql(sql, errors);
     }
+
     public String repairSql(String sql, List<String> errors) {
         return repair(sql, errors, "Preserve the original SQL meaning and output grain.");
     }
+
     public String repairSql(String sql, List<String> errors, AnalyticalPlan plan) {
         Objects.requireNonNull(plan, "plan");
         if (plan.needsClarification()) throw new AnalyticalClarificationException(plan.clarificationQuestion());
         return repair(sql, errors, plan.requirementsText());
     }
+
     private String repair(String sql, List<String> errors, String requirements) {
+        String rankingHint = errors.stream().anyMatch(e -> e.contains("RANK or DENSE_RANK"))
+                ? "\nRANKING RULE: Wrap aggregation in a CTE with DENSE_RANK() or RANK() and filter outside.\n"
+                : "";
+
         String response = chatClient.prompt()
-                .system("Repair one read-only SQL SELECT. Preserve only requested measures. "
-                        + "Resolve aliases in their query scopes. Use schema-supported physical objects. "
-                        + "Do not invent foreign keys. Aggregate independent fact sources before joining. "
-                        + "If a physical table is invalid, remove it and resolve the requested dimensions "
-                        + "from actual column owners. Never preserve nonexistent tables. "
-                        + "Use verified intermediate joins where appropriate. Return SQL only.")
-                .user("REQUIREMENTS:\n" + requirements + "\nERRORS:\n" + String.join("\n", errors)
-                        + "\nINVALID SQL:\n" + sql + "\nDATABASE METADATA:\n"
-                        + schemaGroundingService.verifiedSchema() + "\nJOIN GUIDANCE:\n"
-                        + joinGraphService.buildJoinGuidancePrompt())
-                .call().content();
-        if (response == null || response.isBlank()) throw new IllegalStateException("SQL repair returned empty response");
-        String candidate = sqlSafetyService.validateAndFix(response.replaceAll("(?i)```sql", "")
-                .replace("```", "").trim());
-        if (canonical(candidate).equals(canonical(sql)))
-            throw new IllegalStateException("SQL repair made no progress: " + errors);
+                .system("Repair one read-only PostgreSQL SELECT. Use only verified tables, joins, and measures. Return SQL only.")
+                .user("REQUIREMENTS:\n" + requirements
+                        + rankingHint
+                        + "\nERRORS:\n" + String.join("\n", errors)
+                        + "\nINVALID SQL:\n" + sql
+                        + "\nSCHEMA:\n" + schemaGroundingService.verifiedSchema()
+                        + "\nJOINS:\n" + joinGraphService.buildJoinGuidancePrompt())
+                .call()
+                .content();
+
+        if (response == null || response.isBlank()) {
+            throw new SqlRepairStalledException("SQL repair returned empty response");
+        }
+        String candidate = sqlSafetyService.validateAndFix(
+                response.replaceAll("(?i)```sql", "").replace("```", "").trim());
+        if (canonical(candidate).equals(canonical(sql))) {
+            throw new SqlRepairStalledException("SQL repair made no progress: " + errors);
+        }
         return candidate;
     }
-    private String canonical(String sql) { return sql.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT); }
+
+    private String canonical(String sql) {
+        return sql.replaceAll("--[^\\n]*|/\\*[\\s\\S]*?\\*/", " ")
+                .trim()
+                .replaceAll("\\s+", " ")
+                .toLowerCase(Locale.ROOT);
+    }
 }

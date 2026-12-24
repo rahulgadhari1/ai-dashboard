@@ -18,6 +18,9 @@ public class SqlAgentService {
     @Value("${dashboard.adaptive.enabled:true}")
     private boolean adaptiveEnabled;
 
+    @Value("${dashboard.adaptive.fallback-to-legacy:false}")
+    private boolean fallbackToLegacy;
+
     @Value("${dashboard.adaptive.default-connection:default}")
     private String defaultConnection;
 
@@ -36,15 +39,13 @@ public class SqlAgentService {
             if (!defaultConnection.equals(connectionId)) {
                 throw new SecurityException("Legacy SQL pipeline is restricted to default connection");
             }
-            log.info("Legacy SQL pipeline requested for connection={}", connectionId);
             return existingPipeline.generateSql(question);
         }
         guard.requireAllowed(connectionId);
-        log.info("Adaptive SQL generation requested for connection={}, question='{}'", connectionId, question);
         try {
             return adaptive.generate(connectionId, question);
         } catch (RuntimeException ex) {
-            if (existingPipeline != null && defaultConnection.equals(connectionId)) {
+            if (fallbackToLegacy && existingPipeline != null && defaultConnection.equals(connectionId)) {
                 log.warn("Adaptive SQL failed for connection={}, falling back to legacy pipeline: {}",
                         connectionId, ex.getMessage());
                 return existingPipeline.generateSql(question);

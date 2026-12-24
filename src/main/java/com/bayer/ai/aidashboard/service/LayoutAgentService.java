@@ -13,8 +13,8 @@ import java.util.*;
 @Service
 @RequiredArgsConstructor
 @Slf4j
-@SuppressWarnings({"rawtypes", "unchecked"})
 public class LayoutAgentService {
+
     private final ChatClient chatClient;
     private final ObjectMapper mapper;
     private final VisualizationDecisionEngine visualizationDecisionEngine;
@@ -25,9 +25,19 @@ public class LayoutAgentService {
             "TREEMAP", "FUNNEL_CHART", "WATERFALL_CHART"
     );
 
+    private static final Set<String> SINGLE_MEASURE_CHARTS = Set.of(
+            "PIE_CHART", "DONUT_CHART", "HEATMAP", "TREEMAP", "FUNNEL_CHART", "WATERFALL_CHART"
+    );
+
+    private static final Set<String> TREND_CHARTS = Set.of(
+            "MULTI_LINE_CHART", "LINE_CHART", "AREA_CHART"
+    );
+
     public DashboardLayout generateLayout(String question, DashboardSummary summary) {
         log.info("Generating dashboard layout for question='{}'", question);
-        List recommended = visualizationDecisionEngine.recommendCharts(question, summary);
+        List<String> recommended = toStringList(
+                visualizationDecisionEngine.recommendCharts(question, summary)
+        );
         log.debug("Recommended charts for question='{}': {}", question, recommended);
 
         DashboardLayout layout;
@@ -60,11 +70,7 @@ public class LayoutAgentService {
                     if (node instanceof ObjectNode w) {
                         w.put("dataSource", "tableData");
                         w.remove("filters");
-                        if (w.path("yAxis").isTextual()) {
-                            ArrayNode a = mapper.createArrayNode();
-                            a.add(w.path("yAxis").asText());
-                            w.set("yAxis", a);
-                        }
+                        normalizeWidgetAxes(w);
                         if (w.has("columns")) {
                             w.set("columns", sanitizeColumnsNode(w.get("columns")));
                         }
@@ -78,37 +84,42 @@ public class LayoutAgentService {
             log.warn("Failed to parse LLM layout for question='{}', using fallback layout: {}", question, ex.getMessage());
             layout = new DashboardLayout();
             layout.setTitle("Analytics Dashboard");
-            layout.setWidgets(new ArrayList());
+            layout.setWidgets(new ArrayList<>());
         }
 
         if (layout.getWidgets() == null) {
-            layout.setWidgets(new ArrayList());
+            layout.setWidgets(new ArrayList<>());
         }
 
-        List cols = summary == null || summary.getColumns() == null ? Collections.emptyList() : summary.getColumns();
-        List measures = new ArrayList();
-        List dims = new ArrayList();
+        List<ColumnMetadata> cols = summary == null || summary.getColumns() == null
+                ? Collections.emptyList()
+                : summary.getColumns();
+        List<String> measures = new ArrayList<>();
+        List<String> dims = new ArrayList<>();
+        List<String> allColNames = new ArrayList<>();
         String time = null;
 
-        for (Object item : cols) {
-            if (item instanceof ColumnMetadata col) {
-                if (ColumnSemanticRules.isMeasure(col)) {
-                    measures.add(col.getName());
-                }
-                if ("DIMENSION".equalsIgnoreCase(col.getRole()) || "TIME".equalsIgnoreCase(col.getRole())) {
-                    dims.add(col.getName());
-                }
-                if (time == null && ColumnSemanticRules.isTimeDimension(col)) {
-                    time = col.getName();
-                }
+        for (ColumnMetadata col : cols) {
+            if (col == null || col.getName() == null) {
+                continue;
+            }
+            allColNames.add(col.getName());
+            if (ColumnSemanticRules.isMeasure(col)) {
+                measures.add(col.getName());
+            }
+            if ("DIMENSION".equalsIgnoreCase(col.getRole()) || "TIME".equalsIgnoreCase(col.getRole())) {
+                dims.add(col.getName());
+            }
+            if (time == null && ColumnSemanticRules.isTimeDimension(col)) {
+                time = col.getName();
             }
         }
 
         log.debug("Layout metadata resolved: measures={}, dims={}, time={}", measures, dims, time);
 
-        List valid = new ArrayList();
-        for (Object wObj : layout.getWidgets()) {
-            if (!(wObj instanceof WidgetDefinition w) || w.getType() == null) {
+        List<WidgetDefinition> valid = new ArrayList<>();
+        for (WidgetDefinition w : layout.getWidgets()) {
+            if (w == null || w.getType() == null) {
                 continue;
             }
             String type = w.getType().toUpperCase(Locale.ROOT);
@@ -116,10 +127,12 @@ public class LayoutAgentService {
             w.setDataSource("tableData");
 
             if ("KPI_CARD".equals(type)) {
-                if (!measures.contains(w.getValueField())) {
+                String matchedMeasure = matchField(w.getValueField(), measures);
+                if (matchedMeasure == null) {
                     log.debug("Dropping KPI_CARD with unknown valueField='{}'", w.getValueField());
                     continue;
                 }
+                w.setValueField(matchedMeasure);
                 if (w.getAggregation() == null) {
                     w.setAggregation("SUM");
                 }
@@ -128,19 +141,14 @@ public class LayoutAgentService {
                     continue;
                 }
             } else if ("TABLE".equals(type)) {
-                List allColNames = new ArrayList();
-                for (Object item : cols) {
-                    if (item instanceof ColumnMetadata col) {
-                        allColNames.add(col.getName());
-                    }
-                }
                 if (w.getColumns() == null || w.getColumns().isEmpty()) {
-                    w.setColumns(allColNames);
+                    w.setColumns(new ArrayList<>(allColNames));
                 } else {
-                    List filtered = new ArrayList();
-                    for (Object c : w.getColumns()) {
-                        if (allColNames.contains(c)) {
-                            filtered.add(c);
+                    List<String> filtered = new ArrayList<>();
+                    for (String c : w.getColumns()) {
+                        String matched = matchField(c, allColNames);
+                        if (matched != null && !filtered.contains(matched)) {
+                            filtered.add(matched);
                         }
                     }
                     w.setColumns(filtered);
@@ -163,48 +171,35 @@ public class LayoutAgentService {
 
         layout.setWidgets(valid);
 
-        boolean hasChart = false;
-        for (Object item : valid) {
-            if (item instanceof WidgetDefinition w && CHARTS.contains(w.getType())) {
-                hasChart = true;
-                break;
-            }
-        }
-
+        boolean hasChart = valid.stream().anyMatch(w -> CHARTS.contains(w.getType()));
         if (!hasChart) {
-            for (Object recObj : recommended) {
-                String type = String.valueOf(recObj).toUpperCase(Locale.ROOT);
-                if (!CHARTS.contains(type)) {
+            for (String type : recommended) {
+                String upper = type.toUpperCase(Locale.ROOT);
+                if (!CHARTS.contains(upper)) {
                     continue;
                 }
                 WidgetDefinition w = new WidgetDefinition();
-                w.setType(type);
-                w.setTitle(type.replace('_', ' '));
+                w.setType(upper);
+                w.setTitle(upper.replace('_', ' '));
                 w.setDataSource("tableData");
                 if (configureChart(w, question, measures, dims, time)) {
                     valid.add(w);
-                    log.info("Added fallback chart widget of type='{}'", type);
+                    log.info("Added fallback chart widget of type='{}'", upper);
                     break;
                 }
             }
         }
 
         int kpiAdded = 0;
-        for (Object mObj : measures) {
-            String m = String.valueOf(mObj);
+        for (String m : measures) {
             if (ColumnSemanticRules.isNonAdditive(m)) {
                 continue;
             }
             if (kpiAdded >= 3) {
                 break;
             }
-            boolean exists = false;
-            for (Object item : valid) {
-                if (item instanceof WidgetDefinition w && "KPI_CARD".equals(w.getType()) && m.equals(w.getValueField())) {
-                    exists = true;
-                    break;
-                }
-            }
+            boolean exists = valid.stream()
+                    .anyMatch(w -> "KPI_CARD".equals(w.getType()) && m.equals(w.getValueField()));
             if (!exists) {
                 WidgetDefinition w = new WidgetDefinition();
                 w.setType("KPI_CARD");
@@ -218,40 +213,59 @@ public class LayoutAgentService {
             }
         }
 
-        boolean hasTable = false;
-        for (Object item : valid) {
-            if (item instanceof WidgetDefinition w && "TABLE".equals(w.getType())) {
-                hasTable = true;
-                break;
-            }
-        }
+        boolean hasTable = valid.stream().anyMatch(w -> "TABLE".equals(w.getType()));
         if (!hasTable) {
-            List allColNames = new ArrayList();
-            for (Object item : cols) {
-                if (item instanceof ColumnMetadata col) {
-                    allColNames.add(col.getName());
-                }
-            }
             WidgetDefinition w = new WidgetDefinition();
             w.setType("TABLE");
             w.setTitle("Detailed Data");
             w.setDataSource("tableData");
-            w.setColumns(allColNames);
+            w.setColumns(new ArrayList<>(allColNames));
             valid.add(w);
         }
 
-        valid.sort(Comparator.comparingInt(item -> {
-            WidgetDefinition w = (WidgetDefinition) item;
-            return "KPI_CARD".equals(w.getType()) ? 0 : CHARTS.contains(w.getType()) ? 1 : 2;
-        }));
+        valid.sort(Comparator.comparingInt(w ->
+                "KPI_CARD".equals(w.getType()) ? 0 : CHARTS.contains(w.getType()) ? 1 : 2
+        ));
 
         int idx = 1;
-        for (Object item : valid) {
-            ((WidgetDefinition) item).setWidgetId("widget_" + (idx++));
+        for (WidgetDefinition w : valid) {
+            w.setWidgetId("widget_" + (idx++));
         }
 
         log.info("Completed layout generation for question='{}' with {} valid widget(s)", question, valid.size());
         return layout;
+    }
+
+    private void normalizeWidgetAxes(ObjectNode w) {
+        if (w.path("yAxis").isTextual()) {
+            ArrayNode a = mapper.createArrayNode();
+            a.add(w.path("yAxis").asText());
+            w.set("yAxis", a);
+        } else if (!w.has("yAxis") || w.path("yAxis").isNull()) {
+            String measureField = firstText(w, "measure", "metric", "yField", "valueField");
+            if (measureField != null) {
+                ArrayNode a = mapper.createArrayNode();
+                a.add(measureField);
+                w.set("yAxis", a);
+            }
+        }
+
+        if (!w.has("xAxis") || w.path("xAxis").isNull() || w.path("xAxis").asText().isBlank()) {
+            String dimField = firstText(w, "dimension", "category", "xField", "groupBy");
+            if (dimField != null) {
+                w.put("xAxis", dimField);
+            }
+        }
+    }
+
+    private String firstText(ObjectNode node, String... keys) {
+        for (String key : keys) {
+            JsonNode v = node.get(key);
+            if (v != null && v.isTextual() && !v.asText().isBlank()) {
+                return v.asText().trim();
+            }
+        }
+        return null;
     }
 
     private ArrayNode sanitizeColumnsNode(JsonNode columnsNode) {
@@ -274,33 +288,42 @@ public class LayoutAgentService {
         return sanitized;
     }
 
-    private boolean configureChart(WidgetDefinition w, String question, List measures, List dims, String time) {
+    private boolean configureChart(
+            WidgetDefinition w,
+            String question,
+            List<String> measures,
+            List<String> dims,
+            String time
+    ) {
         String type = w.getType();
         if ("SCATTER_PLOT".equals(type) || "BUBBLE_CHART".equals(type)) {
-            int n = "BUBBLE_CHART".equals(type) ? 3 : 2;
-            if (measures.size() < n) {
+            int requiredY = "BUBBLE_CHART".equals(type) ? 2 : 1;
+            if (measures.size() < requiredY + 1) {
                 return false;
             }
-            String x = measures.contains(w.getXAxis()) ? w.getXAxis() : String.valueOf(measures.get(0));
-            List y = new ArrayList();
+            String x = matchField(w.getXAxis(), measures);
+            if (x == null) {
+                x = measures.get(0);
+            }
+            final String xMeasure = x;
+            List<String> y = new ArrayList<>();
             if (w.getYAxis() != null) {
-                for (Object mObj : w.getYAxis()) {
-                    String m = String.valueOf(mObj);
-                    if (measures.contains(m) && !m.equals(x) && !y.contains(m)) {
+                for (String raw : w.getYAxis()) {
+                    String m = matchField(raw, measures);
+                    if (m != null && !m.equals(xMeasure) && !y.contains(m)) {
                         y.add(m);
                     }
                 }
             }
-            for (Object mObj : measures) {
-                String m = String.valueOf(mObj);
-                if (!m.equals(x) && !y.contains(m) && y.size() < n - 1) {
+            for (String m : measures) {
+                if (!m.equals(xMeasure) && !y.contains(m) && y.size() < requiredY) {
                     y.add(m);
                 }
             }
-            if (y.size() < n - 1) {
+            if (y.size() < requiredY) {
                 return false;
             }
-            w.setXAxis(x);
+            w.setXAxis(xMeasure);
             w.setYAxis(y);
             w.setSeriesField(null);
             return true;
@@ -310,66 +333,67 @@ public class LayoutAgentService {
             return false;
         }
 
-        boolean trend = "MULTI_LINE_CHART".equals(type) || "LINE_CHART".equals(type) || "AREA_CHART".equals(type);
+        boolean trend = TREND_CHARTS.contains(type);
         if (trend && time == null) {
             return false;
         }
 
-        String x = dims.contains(w.getXAxis()) ? w.getXAxis() : (trend ? time : String.valueOf(dims.get(0)));
+        String x = matchField(w.getXAxis(), dims);
+        if (x == null) {
+            x = trend ? time : dims.get(0);
+        }
         w.setXAxis(x);
 
-        String preferredMeasure = choose(question, measures);
-        String measure = preferredMeasure != null ? preferredMeasure : String.valueOf(measures.get(0));
-
-        List y = new ArrayList();
-        if (preferredMeasure != null) {
-            y.add(preferredMeasure);
-        }
+        List<String> y = new ArrayList<>();
         if (w.getYAxis() != null) {
-            for (Object mObj : w.getYAxis()) {
-                String m = String.valueOf(mObj);
-                if (measures.contains(m) && !y.contains(m)) {
+            for (String raw : w.getYAxis()) {
+                String m = matchField(raw, measures);
+                if (m != null && !y.contains(m)) {
                     y.add(m);
                 }
             }
         }
-        if (y.isEmpty() || trend) {
-            y = new ArrayList(List.of(measure));
+
+        if (y.isEmpty()) {
+            String titleMatch = choose(w.getTitle(), measures);
+            String questionMatch = choose(question, measures);
+            String fallback = titleMatch != null ? titleMatch : (questionMatch != null ? questionMatch : measures.get(0));
+            y.add(fallback);
         }
 
-        if (Set.of("PIE_CHART", "DONUT_CHART", "HEATMAP", "TREEMAP", "FUNNEL_CHART", "WATERFALL_CHART").contains(type)) {
-            y = new ArrayList(List.of(y.get(0)));
+        if (SINGLE_MEASURE_CHARTS.contains(type)) {
+            y = List.of(y.get(0));
         }
 
-        String series = dims.contains(w.getSeriesField()) && !x.equals(w.getSeriesField()) ? w.getSeriesField() : null;
+        final String xDim = x;
+        String series = matchField(w.getSeriesField(), dims);
+        if (series != null && series.equals(xDim)) {
+            series = null;
+        }
         if (series == null && (trend || "STACKED_BAR".equals(type))) {
-            List others = new ArrayList();
-            for (Object dObj : dims) {
-                String d = String.valueOf(dObj);
-                if (!d.equals(x)) {
-                    others.add(d);
-                }
+            List<String> others = dims.stream().filter(d -> !d.equals(xDim)).toList();
+            series = choose(w.getTitle(), others);
+            if (series == null) {
+                series = choose(question, others);
             }
-            series = choose(question, others);
             if (series == null && others.size() == 1) {
-                series = String.valueOf(others.get(0));
+                series = others.get(0);
             }
         }
 
         if ("HEATMAP".equals(type) && series == null) {
-            for (Object dObj : dims) {
-                String d = String.valueOf(dObj);
-                if (!d.equals(x)) {
+            for (String d : dims) {
+                if (!d.equals(xDim)) {
                     series = d;
                     break;
                 }
             }
-        }
-        if ("HEATMAP".equals(type) && series == null) {
-            return false;
+            if (series == null) {
+                return false;
+            }
         }
 
-        if (Set.of("PIE_CHART", "DONUT_CHART", "TREEMAP", "FUNNEL_CHART", "WATERFALL_CHART").contains(type)) {
+        if (SINGLE_MEASURE_CHARTS.contains(type)) {
             series = null;
         }
 
@@ -384,15 +408,40 @@ public class LayoutAgentService {
         return true;
     }
 
-    private String choose(String prompt, List fields) {
+    private String matchField(String candidate, List<String> allowed) {
+        if (candidate == null || candidate.isBlank() || allowed == null || allowed.isEmpty()) {
+            return null;
+        }
+        String trimmed = candidate.trim();
+        for (String field : allowed) {
+            if (field.equalsIgnoreCase(trimmed)) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    private List<String> toStringList(List<?> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>(raw.size());
+        for (Object item : raw) {
+            if (item != null) {
+                out.add(String.valueOf(item));
+            }
+        }
+        return out;
+    }
+
+    private String choose(String prompt, List<String> fields) {
         if (prompt == null || fields == null || fields.isEmpty()) {
             return null;
         }
         String q = " " + prompt.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ") + " ";
         String best = null;
         int max = 0;
-        for (Object fObj : fields) {
-            String f = String.valueOf(fObj);
+        for (String f : fields) {
             int score = 0;
             for (String token : f.toLowerCase(Locale.ROOT).split("_")) {
                 if (token.length() < 4 || Set.of("total", "amount", "count", "name").contains(token)) {

@@ -2,9 +2,9 @@ package com.bayer.ai.aidashboard.adaptive;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -17,7 +17,6 @@ import java.util.Set;
 
 /** Fail-closed concept coverage gate. Approved bindings are authoritative. */
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class SemanticConceptCoverageService {
 
@@ -28,9 +27,32 @@ public class SemanticConceptCoverageService {
             "time", "date", "month", "monthly", "year", "yearly",
             "quarter", "quarterly", "week", "weekly", "day", "daily", "period", "timestamp"
     );
+    private static final Set<String> DERIVED_MEASURE_STEMS = Set.of(
+            "expir", "expiry", "aged", "aging", "velocity", "deficit",
+            "shortage", "backlog", "runrate", "coverage", "turnover", "risk"
+    );
+    private static final Set<String> SCHEMA_TEMPORAL_MARKERS = Set.of(
+            "expir", "expiry", "expiration", "date", "time", "timestamp", "at"
+    );
 
     private final ChatClient chatClient;
     private final ObjectMapper mapper;
+    private final SchemaKnowledgeService knowledge;
+
+    public SemanticConceptCoverageService(ChatClient chatClient, ObjectMapper mapper) {
+        this(chatClient, mapper, null);
+    }
+
+    @Autowired
+    public SemanticConceptCoverageService(
+            ChatClient chatClient,
+            ObjectMapper mapper,
+            SchemaKnowledgeService knowledge
+    ) {
+        this.chatClient = chatClient;
+        this.mapper = mapper;
+        this.knowledge = knowledge;
+    }
 
     public CoverageResult check(ResolvedAnalyticalRequest resolved) {
         if (resolved == null || resolved.needsClarification()) {
@@ -128,7 +150,10 @@ public class SemanticConceptCoverageService {
                     }
                     extractedCount++;
                     boolean covered = matchesApproved(entry.getValue(), conceptText)
-                            || ("dimensions".equals(key) && hasTimeRequirement && isTemporalConcept(conceptText));
+                            || ("dimensions".equals(key) && hasTimeRequirement && isTemporalConcept(conceptText))
+                            || ("measures".equals(key) && matchesApproved(boundCalculations, conceptText))
+                            || ("calculations".equals(key) && matchesApproved(boundMeasures, conceptText))
+                            || ("measures".equals(key) && isSchemaDerivableMeasure(resolved, boundMeasures, conceptText));
                     if (!covered) {
                         missing.add(key + ": " + conceptText);
                     }
@@ -162,6 +187,74 @@ public class SemanticConceptCoverageService {
                     "Concept extraction could not be validated: " + ex.getClass().getSimpleName()
                             + ": " + String.valueOf(ex.getMessage())));
         }
+    }
+
+    private boolean isSchemaDerivableMeasure(
+            ResolvedAnalyticalRequest resolved,
+            Set<String> boundMeasures,
+            String conceptText
+    ) {
+        if (knowledge == null || boundMeasures.isEmpty()) {
+            return false;
+        }
+        Set<String> candTokens = singularTokens(normalize(conceptText));
+        if (candTokens.isEmpty()) {
+            return false;
+        }
+        boolean hasDerivedStem = candTokens.stream().anyMatch(token ->
+                DERIVED_MEASURE_STEMS.stream().anyMatch(token::startsWith));
+        if (!hasDerivedStem) {
+            return false;
+        }
+
+        SchemaSnapshot snapshot = knowledge.current(resolved.connectionId());
+        if (snapshot == null || snapshot.tables() == null || snapshot.tables().isEmpty()) {
+            return false;
+        }
+
+        Set<String> reachableTables = new LinkedHashSet<>();
+        for (var m : resolved.measures()) {
+            if (m.table() != null && !m.table().isBlank()) {
+                reachableTables.add(m.table().toLowerCase(Locale.ROOT));
+            }
+        }
+        for (var d : resolved.dimensions()) {
+            if (d.table() != null && !d.table().isBlank()) {
+                reachableTables.add(d.table().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (snapshot.foreignKeys() != null) {
+            for (var fk : snapshot.foreignKeys()) {
+                String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
+                String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
+                if (reachableTables.contains(src) && !tgt.isBlank()) reachableTables.add(tgt);
+                if (reachableTables.contains(tgt) && !src.isBlank()) reachableTables.add(src);
+            }
+        }
+
+        for (var table : snapshot.tables()) {
+            if (table.name() == null || (!reachableTables.isEmpty()
+                    && !reachableTables.contains(table.name().toLowerCase(Locale.ROOT)))) {
+                continue;
+            }
+            if (table.columns() == null) {
+                continue;
+            }
+            for (var col : table.columns()) {
+                String colNorm = normalize(col.name());
+                String typeNorm = col.jdbcType() == null ? "" : col.jdbcType().toUpperCase(Locale.ROOT);
+                boolean matchesStem = candTokens.stream().anyMatch(token ->
+                        colNorm.contains(token) || token.contains(colNorm));
+                boolean isTemporalCol = typeNorm.contains("DATE") || typeNorm.contains("TIME")
+                        || SCHEMA_TEMPORAL_MARKERS.stream().anyMatch(colNorm::contains);
+                if (matchesStem || (candTokens.stream().anyMatch(t -> t.startsWith("expir")) && isTemporalCol)) {
+                    log.debug("Allowing derivable measure '{}' via schema column {}.{}",
+                            conceptText, table.name(), col.name());
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean isTemporalConcept(String candidate) {

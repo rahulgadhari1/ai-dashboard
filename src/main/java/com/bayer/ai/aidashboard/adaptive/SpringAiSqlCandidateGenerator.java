@@ -5,8 +5,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 @Component
 @Slf4j
@@ -30,8 +32,18 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             throw new IllegalArgumentException("Semantic bindings unresolved or schema changed");
         }
 
+        Set<String> relevantTables = collectRelevantTables(schema, resolved);
+        List<SchemaSnapshot.TableInfo> tablesToInclude = relevantTables.isEmpty()
+                ? schema.tables()
+                : schema.tables().stream()
+                .filter(t -> t.name() != null && relevantTables.contains(t.name().toLowerCase(Locale.ROOT)))
+                .toList();
+        if (tablesToInclude.isEmpty()) {
+            tablesToInclude = schema.tables();
+        }
+
         StringBuilder catalog = new StringBuilder();
-        for (var t : schema.tables()) {
+        for (var t : tablesToInclude) {
             catalog.append(t.schema() == null ? "" : t.schema() + ".")
                     .append(t.name())
                     .append(" (");
@@ -41,11 +53,21 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             catalog.append(")\n");
         }
 
+        List<SchemaSnapshot.ForeignKeyInfo> relevantFks = relevantTables.isEmpty() || schema.foreignKeys() == null
+                ? schema.foreignKeys()
+                : schema.foreignKeys().stream()
+                .filter(fk -> fk.sourceTable() != null && fk.targetTable() != null
+                        && relevantTables.contains(fk.sourceTable().toLowerCase(Locale.ROOT))
+                        && relevantTables.contains(fk.targetTable().toLowerCase(Locale.ROOT)))
+                .toList();
+
         String systemPrompt = """
                 Generate exactly one read-only SELECT statement for the supplied database dialect.
                 Use only tables, columns, and foreign keys present in SCHEMA and FOREIGN KEYS.
                 Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC PLAN.
-                When TIME specifies a granularity (e.g. MONTH, YEAR, QUARTER, WEEK, DAY), bucket a matching date/timestamp column from SCHEMA in the SELECT, GROUP BY, and ORDER BY clauses.
+                When TIME is empty, do NOT add DATE_TRUNC, EXTRACT, date_part, strftime, to_char, or time columns to SELECT or GROUP BY.
+                Do NOT join extra tables beyond those needed for VERIFIED DIMENSIONS, VERIFIED MEASURES, FILTERS, and their direct foreign-key bridges.
+                For ranked or top-N queries, compute all aggregates in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE that projects every rank alias alongside the grain and measure columns, and filter/order on those aliases in the outer query. Never put window functions in WHERE or reference a rank alias outside its defining CTE.
                 Aggregate independent facts at compatible grains before joining across tables.
                 Ratios must divide aggregated numerator by aggregated denominator, with zero protection (e.g. NULLIF(..., 0)).
                 For contribution, share, or percentage-of-total questions, compute each group's share against the overall total across all rows using a window sum or total subquery/CTE (e.g. 100.0 * agg_val / NULLIF(SUM(agg_val) OVER (), 0)), and never divide a grouped aggregate by the same grouped aggregate.
@@ -60,17 +82,16 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
 
         String userPrompt = "DIALECT: " + schema.dialect()
                 + "\nSCHEMA:\n" + catalog
-                + "\nFOREIGN KEYS:\n" + schema.foreignKeys()
+                + "\nFOREIGN KEYS:\n" + relevantFks
                 + "\nSEMANTIC PLAN:\n" + semanticPrompt
                 + extraHint
-                + "\nAPPROVED SQL EXAMPLES:\n" + examples
+                + (examples == null || examples.isEmpty() ? "" : "\nAPPROVED SQL EXAMPLES:\n" + examples)
                 + "\nQUESTION:\n" + question
                 + "\nPREVIOUS VALIDATION ERROR:\n" + (diagnostic == null ? "" : diagnostic);
 
-        log.info("Sending SQL prompt to LLM. connection={}, fingerprint={}, question='{}'",
-                resolved.connectionId(), resolved.schemaFingerprint(), question);
-        log.debug("SQL LLM system prompt:\n{}", systemPrompt);
-        log.debug("SQL LLM user prompt:\n{}", userPrompt);
+        log.info("Sending SQL prompt to LLM. connection={}, fingerprint={}, tables={}/{}, question='{}'",
+                resolved.connectionId(), resolved.schemaFingerprint(),
+                tablesToInclude.size(), schema.tables().size(), question);
 
         String response = chatClient.prompt()
                 .system(systemPrompt)
@@ -80,7 +101,6 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
 
         log.info("Received SQL response from LLM. connection={}, length={}",
                 resolved.connectionId(), response == null ? 0 : response.length());
-        log.debug("SQL LLM raw response:\n{}", response);
 
         if (response == null || response.isBlank()) {
             log.error("SQL candidate generation returned an empty response. connection={}, fingerprint={}",
@@ -101,5 +121,28 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
 
         log.info("SQL candidate ready for connection={}, length={}", resolved.connectionId(), cleaned.length());
         return cleaned;
+    }
+
+    private Set<String> collectRelevantTables(SchemaSnapshot schema, ResolvedAnalyticalRequest resolved) {
+        Set<String> boundTables = new LinkedHashSet<>();
+        for (var b : resolved.dimensions()) {
+            if (b.table() != null && !b.table().isBlank()) boundTables.add(b.table().toLowerCase(Locale.ROOT));
+        }
+        for (var b : resolved.measures()) {
+            if (b.table() != null && !b.table().isBlank()) boundTables.add(b.table().toLowerCase(Locale.ROOT));
+        }
+        if (boundTables.isEmpty() || schema.foreignKeys() == null) {
+            return boundTables;
+        }
+        Set<String> relevant = new LinkedHashSet<>(boundTables);
+        for (var fk : schema.foreignKeys()) {
+            String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
+            String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
+            if (!src.isBlank() && !tgt.isBlank() && boundTables.contains(src) && boundTables.contains(tgt)) {
+                relevant.add(src);
+                relevant.add(tgt);
+            }
+        }
+        return relevant;
     }
 }

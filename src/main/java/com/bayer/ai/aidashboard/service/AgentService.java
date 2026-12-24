@@ -35,12 +35,16 @@ public class AgentService {
     private final SqlLearningRepository sqlLearningRepository;
 
     public DashboardResponse analyze(String prompt) {
+        long startNs = System.nanoTime();
         try {
             if (prompt == null || prompt.isBlank()) {
                 return message(prompt, "Question is empty", "ERROR");
             }
             QueryIntent intent = queryIntentService.detect(prompt);
+            long discStart = System.nanoTime();
             List<DiscoveryResult> sources = sourceDiscoveryService.discover(prompt);
+            long discMs = elapsedMs(discStart);
+
             if (sourceDiscoveryService.isExplicitFileRequest(prompt)) {
                 String p = prompt.toLowerCase(Locale.ROOT);
                 if (p.contains("analyze") || p.contains("analyse") || p.contains("profile") || p.contains("summarize")) {
@@ -55,11 +59,14 @@ public class AgentService {
                 }
                 return fileSearch(prompt);
             }
-            return database(prompt, intent);
+            DashboardResponse response = database(prompt, intent);
+            log.info("Analysis completed. discoveryMs={}, totalMs={}, records={}",
+                    discMs, elapsedMs(startNs), response.getRecordCount());
+            return response;
         } catch (AnalyticalClarificationException ex) {
             return message(prompt, ex.getMessage(), "CLARIFICATION");
         } catch (Exception ex) {
-            log.error("Analysis failed for prompt='{}': {}", prompt, ex.getMessage(), ex);
+            log.error("Analysis failed for prompt='{}' after {} ms: {}", prompt, elapsedMs(startNs), ex.getMessage(), ex);
             String detail = (ex.getMessage() == null || ex.getMessage().isBlank())
                     ? ex.getClass().getSimpleName()
                     : ex.getMessage();
@@ -69,6 +76,7 @@ public class AgentService {
 
     private DashboardResponse database(String prompt, QueryIntent intent) {
         String sql;
+        long sqlStart = System.nanoTime();
         try {
             sql = sqlAgentService.generateSql(prompt);
         } catch (RuntimeException ex) {
@@ -81,10 +89,18 @@ public class AgentService {
             }
             throw ex;
         }
+        long sqlMs = elapsedMs(sqlStart);
+
         if (sql == null || sql.isBlank()) {
             throw new IllegalStateException("Generated SQL query is empty");
         }
+
+        long queryStart = System.nanoTime();
         var data = jdbcTemplate.queryForList(sql);
+        long queryMs = elapsedMs(queryStart);
+        log.info("SQL pipeline timings. sqlGenMs={}, jdbcMs={}, rows={}",
+                sqlMs, queryMs, data == null ? 0 : data.size());
+
         markExecutedApprovedSafely(prompt, sql, data);
         return dashboard(prompt, intent, data, sql);
     }
@@ -115,7 +131,6 @@ public class AgentService {
         String lowerPrompt = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
         String lowerSql = sql.toLowerCase(Locale.ROOT);
 
-        // Reject NaN/Infinity values in any numeric column
         for (Object item : data) {
             if (!(item instanceof Map row)) {
                 continue;
@@ -130,7 +145,6 @@ public class AgentService {
             }
         }
 
-        // Catch self-divided percentage/share bugs where every row across multiple rows equals 100%
         boolean looksLikeShareOrPct = lowerPrompt.contains("contribution")
                 || lowerPrompt.contains("share")
                 || lowerPrompt.contains("percentage")
@@ -306,5 +320,9 @@ public class AgentService {
                 .layout(null)
                 .datasets(Collections.emptyMap())
                 .build();
+    }
+
+    private long elapsedMs(long startNs) {
+        return (System.nanoTime() - startNs) / 1_000_000L;
     }
 }

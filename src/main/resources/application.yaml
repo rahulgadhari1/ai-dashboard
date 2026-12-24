@@ -6,20 +6,24 @@ spring:
     url: jdbc:postgresql://localhost:5432/analytics
     username: postgres
     password: postgres
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 5000
 
   jpa:
     hibernate:
       ddl-auto: update
-    show-sql: true
+    show-sql: false
 
   ai:
     ollama:
       base-url: http://localhost:11434
-
       chat:
         options:
           model: dashboard-agent
           temperature: 0
+          num-ctx: 4096
+          num-predict: 512
 
     mcp:
       server:
@@ -36,7 +40,9 @@ app:
 
 logging:
   level:
-    org.springframework.ai: DEBUG
+    org.springframework.ai: WARN
+    org.hibernate.SQL: WARN
+    #com.bayer.ai.aidashboard: INFO
     com.bayer.ai.aidashboard: DEBUG
 
 dashboard:
@@ -45,8 +51,12 @@ dashboard:
       enabled: false
   adaptive:
     enabled: true
+    fallback-to-legacy: false
+    default-connection: default
     allowed-connections: default
     use-primary-learning-store: false
+    intent-enrichment:
+      skip-when-resolved: true
   learning:
     datasource:
       url: jdbc:postgresql://localhost:5432/analytics
