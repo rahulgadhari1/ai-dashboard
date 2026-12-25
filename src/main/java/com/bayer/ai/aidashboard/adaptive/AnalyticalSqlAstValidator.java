@@ -7,17 +7,26 @@ import net.sf.jsqlparser.statement.select.OrderByElement;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.SetOperationList;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Generic AST guard that verifies required analytical clauses without rejecting
- * valid CTE, window-ranking, or UNION ALL shapes, while catching unrequested time bucketing.
+ * Generic structural and schema-grounded AST guard.
+ * Validates temporal contracts, qualified/unqualified column references against SchemaSnapshot,
+ * CTE alias scoping, join-key compatibility, and PostgreSQL date-interval operand safety.
  */
 @Service
 @Slf4j
@@ -29,7 +38,38 @@ public class AnalyticalSqlAstValidator {
 
     private static final Pattern TEMPORAL_SQL_SIGNAL_PATTERN = Pattern.compile(
             "(?i)\\b(current_date|current_timestamp|now\\s*\\(\\)|interval\\s+'|"
-                    + "[a-z0-9_]*(?:date|time|timestamp|expiry|expiration|_at)\\b)"
+                    + "dateadd\\s*\\(|datediff\\s*\\(|date_sub\\s*\\(|"
+                    + "[a-z0-9_]*(?:date|time|timestamp|_at)\\b)"
+    );
+
+    private static final Pattern DATE_MINUS_INTERVAL_CMP_PATTERN = Pattern.compile(
+            "(?i)(?:[a-z0-9_$.]+\\s*-\\s*current_date|current_date\\s*-\\s*[a-z0-9_$.]+)\\s*(?:<=|>=|<|>|=|!=|<>)\\s*interval\\s+'[^']+'"
+                    + "|interval\\s+'[^']+'\\s*(?:<=|>=|<|>|=|!=|<>)\\s*(?:[a-z0-9_$.]+\\s*-\\s*current_date|current_date\\s*-\\s*[a-z0-9_$.]+)"
+    );
+
+    private static final Pattern QUALIFIED_REF_PATTERN = Pattern.compile(
+            "(?i)\\b([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)\\b"
+    );
+
+    private static final Pattern CTE_BLOCK_PATTERN = Pattern.compile(
+            "(?is)(?:with|,\\s*)([a-z_][a-z0-9_]*)\\s*(?:\\(([^)]*)\\))?\\s+as\\s*\\("
+    );
+
+    private static final Pattern FROM_OR_JOIN_ALIAS_PATTERN = Pattern.compile(
+            "(?i)\\b(?:from|join)\\s+(?:([a-z_][a-z0-9_]*)\\.)?([a-z_][a-z0-9_]*)(?:\\s+(?:as\\s+)?([a-z_][a-z0-9_]*))?"
+    );
+
+    private static final Pattern JOIN_ON_PAIR_PATTERN = Pattern.compile(
+            "(?i)\\b([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)\\s*=\\s*([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)"
+    );
+
+    private static final Pattern SELF_RATIO_PATTERN = Pattern.compile(
+            "(?i)\\b([a-z0-9_$.]+)\\s*/\\s*nullif\\s*\\(\\s*\\1\\s*,"
+    );
+
+    private static final Set<String> SQL_KEYWORDS_OR_SCHEMAS = Set.of(
+            "public", "information_schema", "pg_catalog", "dbo", "sys",
+            "select", "from", "where", "join", "on", "and", "or", "as", "case", "when", "then", "else", "end"
     );
 
     private static final Pattern JOIN_PATTERN = Pattern.compile("(?i)\\bjoin\\b");
@@ -40,18 +80,56 @@ public class AnalyticalSqlAstValidator {
             "(?is).*\\b(limit|fetch)\\b.*|.*\\b[a-z0-9_]*(?:rank|rnk|row_num)[a-z0-9_]*\\s*(<=|<|=)\\s*\\d+.*"
     );
 
-    private static final Pattern EXPLICIT_TIME_REQUEST_PATTERN = Pattern.compile(
-            "(?i)\\b(by\\s+(day|daily|week|weekly|month|monthly|quarter|quarterly|year|yearly)|"
-                    + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
-    );
+    private final TemporalContractExtractor temporalContractExtractor;
+    private final TemporalContractAdapter temporalContractAdapter;
+    private final SchemaKnowledgeService schemaKnowledgeService;
+
+    public AnalyticalSqlAstValidator() {
+        this(new TemporalContractExtractor(), null);
+    }
+
+    public AnalyticalSqlAstValidator(TemporalContractExtractor temporalContractExtractor) {
+        this(temporalContractExtractor, null);
+    }
+
+    @Autowired
+    public AnalyticalSqlAstValidator(
+            TemporalContractExtractor temporalContractExtractor,
+            @Nullable SchemaKnowledgeService schemaKnowledgeService
+    ) {
+        this.temporalContractExtractor = temporalContractExtractor == null
+                ? new TemporalContractExtractor() : temporalContractExtractor;
+        this.temporalContractAdapter = new TemporalContractAdapter(this.temporalContractExtractor);
+        this.schemaKnowledgeService = schemaKnowledgeService;
+    }
 
     public void validate(ResolvedAnalyticalRequest plan, String sql) {
+        AnalyticalTemporalContract contract = temporalContractAdapter.resolve(plan);
+        validate(plan, contract, sql);
+    }
+
+    public void validate(ResolvedAnalyticalRequest plan, AnalyticalTemporalContract temporalContract, String sql) {
+        validate(plan, temporalContract, null, sql);
+    }
+
+    public void validate(
+            ResolvedAnalyticalRequest plan,
+            AnalyticalTemporalContract temporalContract,
+            @Nullable SchemaSnapshot snapshot,
+            String sql
+    ) {
         if (plan.needsClarification()) {
             throw new IllegalArgumentException(plan.clarificationQuestion());
         }
         if (sql == null || sql.isBlank()) {
             throw new IllegalArgumentException("SQL is required");
         }
+
+        AnalyticalTemporalContract contract = temporalContract == null
+                ? temporalContractAdapter.resolve(plan)
+                : temporalContract;
+
+        SchemaSnapshot effectiveSnapshot = snapshot != null ? snapshot : resolveSnapshotSafely(plan.connectionId());
 
         log.debug("Validating SQL AST for connection={}, sql={}", plan.connectionId(), sql);
 
@@ -67,7 +145,7 @@ public class AnalyticalSqlAstValidator {
             }
 
             List<String> errors = new ArrayList<>();
-            String fullSqlLower = sql.toLowerCase(Locale.ROOT);
+            String fullSqlLower = stripCommentsAndLiterals(sql).toLowerCase(Locale.ROOT);
             String groupSql = primary.getGroupBy() == null ? "" : primary.getGroupBy().toString().toLowerCase(Locale.ROOT);
             String whereSql = primary.getWhere() == null ? "" : primary.getWhere().toString().toLowerCase(Locale.ROOT);
             String havingSql = primary.getHaving() == null ? "" : primary.getHaving().toString().toLowerCase(Locale.ROOT);
@@ -76,9 +154,29 @@ public class AnalyticalSqlAstValidator {
             boolean hasWindowRank = WINDOW_RANK_PATTERN.matcher(fullSqlLower).find();
             boolean hasTimeBucket = TIME_BUCKET_CALL_PATTERN.matcher(fullSqlLower).find();
             boolean hasTemporalSignal = hasTimeBucket || TEMPORAL_SQL_SIGNAL_PATTERN.matcher(fullSqlLower).find();
+            boolean requiresTimeBucketing = contract.requiresTimeBucketing();
+            boolean hasLookbackWindows = contract.hasLookbackWindows();
 
-            if (plan.timeRequirements().isEmpty() && hasTimeBucket && !asksForTimeBreakdown(plan.originalQuestion())) {
+            boolean bucketInGroupOrSelect = TIME_BUCKET_CALL_PATTERN.matcher(groupSql).find()
+                    || (primary.getSelectItems() != null && primary.getSelectItems().stream()
+                    .anyMatch(item -> {
+                        String s = item.toString().toLowerCase(Locale.ROOT);
+                        return TIME_BUCKET_CALL_PATTERN.matcher(s).find() && !s.contains(" case ");
+                    }));
+            if (!requiresTimeBucketing && bucketInGroupOrSelect) {
                 errors.add("Unrequested time bucketing (DATE_TRUNC/EXTRACT) when no time breakdown was requested");
+            }
+
+            if (DATE_MINUS_INTERVAL_CMP_PATTERN.matcher(fullSqlLower).find()) {
+                errors.add("Invalid date-interval comparison (date minus date is integer days, not INTERVAL)");
+            }
+
+            if (SELF_RATIO_PATTERN.matcher(fullSqlLower).find()) {
+                errors.add("Degenerate ratio detected (numerator equals denominator)");
+            }
+
+            if (effectiveSnapshot != null) {
+                validateSchemaBindingsAndJoins(effectiveSnapshot, fullSqlLower, errors);
             }
 
             for (String term : plan.aggregationGrain()) {
@@ -86,7 +184,10 @@ public class AnalyticalSqlAstValidator {
                 if (column != null && (containsIdentifier(groupSql, column) || containsIdentifier(fullSqlLower, column))) {
                     continue;
                 }
-                if (isTemporalTerm(term) && hasTimeBucket) {
+                if (isTemporalTerm(term) && (hasTimeBucket || !requiresTimeBucketing)) {
+                    continue;
+                }
+                if (containsIdentifier(fullSqlLower, norm(term).replace(' ', '_'))) {
                     continue;
                 }
                 errors.add("Missing grouping concept: " + term);
@@ -105,7 +206,9 @@ public class AnalyticalSqlAstValidator {
 
             for (var t : plan.timeRequirements()) {
                 String column = dimensionColumn(plan, t.dimensionTerm());
-                boolean requiresBucket = t.granularity() != null && !"NONE".equalsIgnoreCase(t.granularity());
+                boolean requiresBucket = requiresTimeBucketing
+                        && t.granularity() != null
+                        && !"NONE".equalsIgnoreCase(t.granularity());
                 boolean hasGranularityBucket = requiresBucket && hasTimeBucket;
                 boolean syntheticTemporalTerm = isTemporalTerm(t.dimensionTerm());
 
@@ -117,8 +220,9 @@ public class AnalyticalSqlAstValidator {
                         errors.add("Missing time bucketing for: " + t.dimensionTerm());
                     }
                 } else if (!hasGranularityBucket) {
-                    boolean satisfiedByLookback = !requiresBucket && syntheticTemporalTerm && hasTemporalSignal;
-                    if (!satisfiedByLookback) {
+                    boolean satisfiedByWindowOrBucket = (!requiresBucket && syntheticTemporalTerm && hasTemporalSignal)
+                            || (hasLookbackWindows && hasTemporalSignal);
+                    if (!satisfiedByWindowOrBucket) {
                         errors.add("Missing time dimension: " + t.dimensionTerm());
                     }
                     if (requiresBucket) {
@@ -180,8 +284,119 @@ public class AnalyticalSqlAstValidator {
         }
     }
 
-    private boolean asksForTimeBreakdown(String question) {
-        return question != null && EXPLICIT_TIME_REQUEST_PATTERN.matcher(question).find();
+    private void validateSchemaBindingsAndJoins(SchemaSnapshot snapshot, String sqlLower, List<String> errors) {
+        if (snapshot.tables() == null || snapshot.tables().isEmpty()) {
+            return;
+        }
+
+        Map<String, Set<String>> tableColumns = new HashMap<>();
+        for (var t : snapshot.tables()) {
+            if (t.name() == null) continue;
+            Set<String> cols = new HashSet<>();
+            if (t.columns() != null) {
+                for (var c : t.columns()) {
+                    if (c.name() != null) cols.add(c.name().toLowerCase(Locale.ROOT));
+                }
+            }
+            tableColumns.put(t.name().toLowerCase(Locale.ROOT), cols);
+        }
+
+        Map<String, Set<String>> cteOutputColumns = new LinkedHashMap<>();
+        Matcher cteMatcher = CTE_BLOCK_PATTERN.matcher(sqlLower);
+        while (cteMatcher.find()) {
+            String cteName = cteMatcher.group(1).toLowerCase(Locale.ROOT);
+            Set<String> explicitCols = new LinkedHashSet<>();
+            if (cteMatcher.group(2) != null && !cteMatcher.group(2).isBlank()) {
+                for (String part : cteMatcher.group(2).split(",")) {
+                    String col = part.trim().toLowerCase(Locale.ROOT);
+                    if (!col.isBlank()) explicitCols.add(col);
+                }
+            }
+            cteOutputColumns.put(cteName, explicitCols);
+        }
+
+        Map<String, String> aliasToSource = new HashMap<>();
+        Matcher aliasMatcher = FROM_OR_JOIN_ALIAS_PATTERN.matcher(sqlLower);
+        while (aliasMatcher.find()) {
+            String tableOrCte = aliasMatcher.group(2).toLowerCase(Locale.ROOT);
+            String alias = aliasMatcher.group(3) == null ? tableOrCte : aliasMatcher.group(3).toLowerCase(Locale.ROOT);
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(tableOrCte)) {
+                aliasToSource.put(alias, tableOrCte);
+                aliasToSource.putIfAbsent(tableOrCte, tableOrCte);
+            }
+        }
+
+        Matcher refMatcher = QUALIFIED_REF_PATTERN.matcher(sqlLower);
+        while (refMatcher.find()) {
+            String qualifier = refMatcher.group(1).toLowerCase(Locale.ROOT);
+            String col = refMatcher.group(2).toLowerCase(Locale.ROOT);
+            if (SQL_KEYWORDS_OR_SCHEMAS.contains(qualifier)) {
+                continue;
+            }
+            String resolvedSource = aliasToSource.getOrDefault(qualifier, qualifier);
+            if (tableColumns.containsKey(resolvedSource)) {
+                if (!tableColumns.get(resolvedSource).contains(col)) {
+                    errors.add("Unknown column reference " + qualifier + "." + col + " (table " + resolvedSource + ")");
+                }
+            } else if (cteOutputColumns.containsKey(resolvedSource)) {
+                Set<String> cteCols = cteOutputColumns.get(resolvedSource);
+                if (!cteCols.isEmpty() && !cteCols.contains(col)) {
+                    errors.add("Unknown CTE column reference " + qualifier + "." + col);
+                }
+            }
+        }
+
+        if (snapshot.foreignKeys() != null && !snapshot.foreignKeys().isEmpty()) {
+            Set<String> allowedPairs = new HashSet<>();
+            for (var fk : snapshot.foreignKeys()) {
+                if (fk.sourceTable() == null || fk.targetTable() == null) continue;
+                String sT = fk.sourceTable().toLowerCase(Locale.ROOT);
+                String tT = fk.targetTable().toLowerCase(Locale.ROOT);
+                String sC = fk.sourceColumn() == null ? "" : fk.sourceColumn().toLowerCase(Locale.ROOT);
+                String tC = fk.targetColumn() == null ? "" : fk.targetColumn().toLowerCase(Locale.ROOT);
+                allowedPairs.add(sT + "." + sC + "=" + tT + "." + tC);
+                allowedPairs.add(tT + "." + tC + "=" + sT + "." + sC);
+            }
+
+            Matcher joinOnMatcher = JOIN_ON_PAIR_PATTERN.matcher(sqlLower);
+            while (joinOnMatcher.find()) {
+                String lAlias = joinOnMatcher.group(1).toLowerCase(Locale.ROOT);
+                String lCol = joinOnMatcher.group(2).toLowerCase(Locale.ROOT);
+                String rAlias = joinOnMatcher.group(3).toLowerCase(Locale.ROOT);
+                String rCol = joinOnMatcher.group(4).toLowerCase(Locale.ROOT);
+
+                String lSrc = aliasToSource.get(lAlias);
+                String rSrc = aliasToSource.get(rAlias);
+                if (lSrc == null || rSrc == null || !tableColumns.containsKey(lSrc) || !tableColumns.containsKey(rSrc)) {
+                    continue;
+                }
+                if (lSrc.equals(rSrc)) {
+                    continue;
+                }
+                String fwd = lSrc + "." + lCol + "=" + rSrc + "." + rCol;
+                String rev = rSrc + "." + rCol + "=" + lSrc + "." + lCol;
+                boolean sameKeyName = lCol.equals(rCol) && lCol.endsWith("_id");
+                if (!allowedPairs.contains(fwd) && !allowedPairs.contains(rev) && !sameKeyName) {
+                    errors.add("Unverified join predicate: " + lAlias + "." + lCol + " = " + rAlias + "." + rCol);
+                }
+            }
+        }
+    }
+
+    private String stripCommentsAndLiterals(String sql) {
+        return sql.replaceAll("--[^\\n]*|/\\*[\\s\\S]*?\\*/", " ")
+                .replaceAll("'[^']*'", "''");
+    }
+
+    private SchemaSnapshot resolveSnapshotSafely(String connectionId) {
+        if (schemaKnowledgeService == null || connectionId == null) {
+            return null;
+        }
+        try {
+            return schemaKnowledgeService.current(connectionId);
+        } catch (RuntimeException ex) {
+            return null;
+        }
     }
 
     private int countMatches(Pattern pattern, String text) {

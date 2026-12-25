@@ -2,17 +2,15 @@ package com.bayer.ai.aidashboard.adaptive;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
-import java.util.regex.Pattern;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class StructuredAnalyticalIntentService {
 
@@ -36,19 +34,42 @@ public class StructuredAnalyticalIntentService {
             "DAY", "WEEK", "MONTH", "QUARTER", "YEAR", "NONE"
     );
 
-    private static final Pattern EXPLICIT_TIME_REQUEST_PATTERN = Pattern.compile(
-            "(?i)\\b(by\\s+(day|daily|week|weekly|month|monthly|quarter|quarterly|year|yearly)|"
-                    + "(day|daily|week|weekly|month|monthly|quarter|quarterly|year|yearly)\\s+(sales|revenue|trend|trends|breakdown)|"
-                    + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
-    );
-
     private final ChatClient chatClient;
     private final ObjectMapper mapper;
     private final SchemaKnowledgeService knowledge;
     private final SemanticDefinitionRepository definitions;
+    private final SchemaGraphService schemaGraphService;
+    private final TemporalContractExtractor temporalContractExtractor;
 
     @Value("${dashboard.adaptive.intent-enrichment.skip-when-resolved:false}")
     private boolean skipWhenResolved;
+
+    public StructuredAnalyticalIntentService(
+            ChatClient chatClient,
+            ObjectMapper mapper,
+            SchemaKnowledgeService knowledge,
+            SemanticDefinitionRepository definitions
+    ) {
+        this(chatClient, mapper, knowledge, definitions, new SchemaGraphService(), new TemporalContractExtractor());
+    }
+
+    @Autowired
+    public StructuredAnalyticalIntentService(
+            ChatClient chatClient,
+            ObjectMapper mapper,
+            SchemaKnowledgeService knowledge,
+            SemanticDefinitionRepository definitions,
+            SchemaGraphService schemaGraphService,
+            TemporalContractExtractor temporalContractExtractor
+    ) {
+        this.chatClient = chatClient;
+        this.mapper = mapper;
+        this.knowledge = knowledge;
+        this.definitions = definitions;
+        this.schemaGraphService = schemaGraphService == null ? new SchemaGraphService() : schemaGraphService;
+        this.temporalContractExtractor = temporalContractExtractor == null
+                ? new TemporalContractExtractor() : temporalContractExtractor;
+    }
 
     public ResolvedAnalyticalRequest enrich(ResolvedAnalyticalRequest base) {
         Objects.requireNonNull(base, "Resolved request cannot be null");
@@ -77,6 +98,10 @@ public class StructuredAnalyticalIntentService {
         log.info("Enriching structured analytical intent. connection={}, dimensions={}, measures={}, question='{}'",
                 base.connectionId(), knownDimensionTerms, knownMeasureTerms, base.originalQuestion());
 
+        TemporalContract temporalContract = temporalContractExtractor.extract(base.originalQuestion());
+        SchemaSnapshot snapshot = knowledge == null ? null : knowledge.current(base.connectionId());
+        SchemaGraphService.SchemaGraph graph = snapshot == null ? null : schemaGraphService.build(snapshot);
+
         String response = null;
         try {
             response = chatClient.prompt()
@@ -103,7 +128,8 @@ public class StructuredAnalyticalIntentService {
                             - Do not invent filters, rankings, dates, or sorting.
                             - Use exact terms from the approved lists above when available.
                             - For "top N <entity> by <measure>", put <entity> in aggregationGrain and leave partitionTerms EMPTY ([]).
-                            - Only add timeRequirements when the question asks for a time trend, breakdown, or period filter.
+                            - Only add timeRequirements when the question asks for a time-series breakdown or explicit date range.
+                            - Rolling/lookback windows (e.g. "last 30 days", "under 90 days") do NOT require time bucketing.
                             - Always use "ASC" or "DESC" for direction fields (never null).
                             - Return JSON only, no Markdown.
                             """.formatted(
@@ -151,31 +177,40 @@ public class StructuredAnalyticalIntentService {
 
             List<ResolvedAnalyticalRequest.FilterRequirement> resolvedFilters = new ArrayList<>();
             for (var f : filters) {
-                String matched = resolveDimensionTerm(base, f.dimensionTerm(), enrichedDimensions, dimensions, allKnown);
+                String matched = resolveDimensionTerm(base, snapshot, graph, f.dimensionTerm(), enrichedDimensions, dimensions, allKnown);
                 if (matched == null) missing.add("Unbound concept: " + f.dimensionTerm());
                 else resolvedFilters.add(new ResolvedAnalyticalRequest.FilterRequirement(matched, f.operator(), f.literal()));
             }
 
             List<ResolvedAnalyticalRequest.TimeRequirement> resolvedTimes = new ArrayList<>();
             for (var t : times) {
+                boolean bucketRequested = temporalContract.requiresTimeBucketing()
+                        || (t.granularity() != null && !"NONE".equalsIgnoreCase(t.granularity()))
+                        || t.startInclusive() != null
+                        || t.endExclusive() != null;
+                if (!bucketRequested && !temporalContract.hasLookbackWindow()) {
+                    continue;
+                }
                 String matched = resolveTerm(dimensions, t.dimensionTerm());
                 if (matched == null && isTemporalWord(t.dimensionTerm())) {
                     matched = normalize(t.dimensionTerm());
                     resolvedTemporalTerms.add(matched);
-                    ensureTemporalDimensionBinding(base, t, enrichedDimensions, dimensions, allKnown);
+                    ensureTemporalDimensionBinding(base, snapshot, graph, t, enrichedDimensions, dimensions, allKnown);
                 }
                 if (matched == null) missing.add("Unbound concept: " + t.dimensionTerm());
-                else resolvedTimes.add(new ResolvedAnalyticalRequest.TimeRequirement(matched, t.granularity(), t.startInclusive(), t.endExclusive()));
+                else resolvedTimes.add(new ResolvedAnalyticalRequest.TimeRequirement(
+                        matched, t.granularity(), t.startInclusive(), t.endExclusive()
+                ));
             }
 
-            if (resolvedTimes.isEmpty() && asksForTimeBreakdown(base.originalQuestion())) {
-                String gran = inferGranularityFromQuestion(base.originalQuestion());
-                String term = "NONE".equals(gran) ? "time" : "time." + gran.toLowerCase(Locale.ROOT);
+            if (resolvedTimes.isEmpty() && temporalContract.requiresTimeBucketing()) {
+                String gran = temporalContract.buckets().get(0);
+                String term = "time." + gran.toLowerCase(Locale.ROOT);
                 ResolvedAnalyticalRequest.TimeRequirement inferred =
                         new ResolvedAnalyticalRequest.TimeRequirement(term, gran, null, null);
                 resolvedTimes.add(inferred);
                 resolvedTemporalTerms.add(normalize(term));
-                ensureTemporalDimensionBinding(base, inferred, enrichedDimensions, dimensions, allKnown);
+                ensureTemporalDimensionBinding(base, snapshot, graph, inferred, enrichedDimensions, dimensions, allKnown);
             }
 
             List<ResolvedAnalyticalRequest.RankingRequirement> resolvedRankings = new ArrayList<>();
@@ -184,7 +219,7 @@ public class StructuredAnalyticalIntentService {
                 if (matchedMeasure == null) missing.add("Unbound concept: " + r.measureTerm());
                 List<String> resolvedPartitions = new ArrayList<>();
                 for (String p : r.partitionTerms()) {
-                    String matchedPart = resolveDimensionTerm(base, p, enrichedDimensions, dimensions, allKnown);
+                    String matchedPart = resolveDimensionTerm(base, snapshot, graph, p, enrichedDimensions, dimensions, allKnown);
                     if (matchedPart == null) missing.add("Unbound concept: " + p);
                     else resolvedPartitions.add(matchedPart);
                 }
@@ -196,17 +231,17 @@ public class StructuredAnalyticalIntentService {
             List<String> resolvedGrain = new ArrayList<>();
             for (String term : grain) {
                 String matched = resolveTerm(dimensions, term);
-                if (matched == null && isTemporalWord(term)) {
+                if (matched == null && isTemporalWord(term) && temporalContract.requiresTimeBucketing()) {
                     matched = normalize(term);
                     resolvedTemporalTerms.add(matched);
                     ensureTemporalDimensionBinding(
-                            base,
-                            new ResolvedAnalyticalRequest.TimeRequirement(term, inferGranularityFromQuestion(base.originalQuestion()), null, null),
+                            base, snapshot, graph,
+                            new ResolvedAnalyticalRequest.TimeRequirement(term, temporalContract.buckets().get(0), null, null),
                             enrichedDimensions, dimensions, allKnown
                     );
                 }
                 if (matched == null) {
-                    matched = resolveDimensionTerm(base, term, enrichedDimensions, dimensions, allKnown);
+                    matched = resolveDimensionTerm(base, snapshot, graph, term, enrichedDimensions, dimensions, allKnown);
                 }
                 if (matched == null) missing.add("Unbound concept: " + term);
                 else resolvedGrain.add(matched);
@@ -247,6 +282,8 @@ public class StructuredAnalyticalIntentService {
 
     private String resolveDimensionTerm(
             ResolvedAnalyticalRequest base,
+            SchemaSnapshot snapshot,
+            SchemaGraphService.SchemaGraph graph,
             String candidateTerm,
             List<ResolvedAnalyticalRequest.Binding> enrichedDimensions,
             Set<String> dimensions,
@@ -256,7 +293,7 @@ public class StructuredAnalyticalIntentService {
         if (matched != null) {
             return matched;
         }
-        ResolvedAnalyticalRequest.Binding fallback = resolveDimensionFromCatalogOrSnapshot(base, candidateTerm);
+        ResolvedAnalyticalRequest.Binding fallback = resolveDimensionFromCatalogOrSnapshot(base, snapshot, graph, candidateTerm);
         if (fallback != null) {
             addDimensionBinding(fallback, enrichedDimensions, dimensions, allKnown);
             return normalize(fallback.businessTerm());
@@ -345,6 +382,8 @@ public class StructuredAnalyticalIntentService {
 
     private void ensureTemporalDimensionBinding(
             ResolvedAnalyticalRequest base,
+            SchemaSnapshot snapshot,
+            SchemaGraphService.SchemaGraph graph,
             ResolvedAnalyticalRequest.TimeRequirement timeReq,
             List<ResolvedAnalyticalRequest.Binding> enrichedDimensions,
             Set<String> dimensions,
@@ -355,31 +394,23 @@ public class StructuredAnalyticalIntentService {
         String normTerm = normalize(term);
         if (dimensions.contains(normTerm)) return;
 
-        SchemaSnapshot snapshot = knowledge == null ? null : knowledge.current(base.connectionId());
-        Set<String> candidateTables = collectReachableTables(base, snapshot);
-
+        Set<String> candidateTables = collectReachableTables(base, snapshot, graph);
         String schema = null;
         String table = null;
         String column = null;
         String jdbcType = "DATE";
 
-        if (snapshot != null && snapshot.tables() != null) {
-            for (var t : snapshot.tables()) {
-                if (t.name() == null || (!candidateTables.isEmpty() && !candidateTables.contains(t.name().toLowerCase(Locale.ROOT)))) {
-                    continue;
+        if (graph != null) {
+            List<String> tempCols = graph.temporalColumnsFor(candidateTables);
+            if (!tempCols.isEmpty()) {
+                String first = tempCols.get(0);
+                int dot = first.indexOf('.');
+                if (dot > 0) {
+                    table = first.substring(0, dot);
+                    column = first.substring(dot + 1);
+                    SchemaGraphService.TableProfile profile = graph.profiles().get(table.toLowerCase(Locale.ROOT));
+                    if (profile != null) schema = profile.schema();
                 }
-                for (var c : t.columns()) {
-                    String colLower = c.name() == null ? "" : c.name().toLowerCase(Locale.ROOT);
-                    String typeLower = c.jdbcType() == null ? "" : c.jdbcType().toUpperCase(Locale.ROOT);
-                    if (typeLower.contains("DATE") || typeLower.contains("TIME") || colLower.endsWith("_date") || colLower.endsWith("_at")) {
-                        schema = t.schema();
-                        table = t.name();
-                        column = c.name();
-                        jdbcType = c.jdbcType();
-                        break;
-                    }
-                }
-                if (column != null) break;
             }
         }
 
@@ -387,20 +418,17 @@ public class StructuredAnalyticalIntentService {
                 new ResolvedAnalyticalRequest.Binding(
                         term, schema, table, column, jdbcType, "TIME", timeReq.granularity()
                 ),
-                enrichedDimensions,
-                dimensions,
-                allKnown
+                enrichedDimensions, dimensions, allKnown
         );
     }
 
     private ResolvedAnalyticalRequest.Binding resolveDimensionFromCatalogOrSnapshot(
             ResolvedAnalyticalRequest base,
+            SchemaSnapshot snapshot,
+            SchemaGraphService.SchemaGraph graph,
             String candidateTerm
     ) {
-        if (knowledge == null) return null;
-        SchemaSnapshot snapshot = knowledge.current(base.connectionId());
         if (snapshot == null) return null;
-
         Set<String> candidateTokens = singularTokens(normalize(candidateTerm));
         if (candidateTokens.isEmpty()) return null;
 
@@ -427,7 +455,7 @@ public class StructuredAnalyticalIntentService {
             return null;
         }
 
-        Set<String> reachableTables = collectReachableTables(base, snapshot);
+        Set<String> reachableTables = collectReachableTables(base, snapshot, graph);
 
         SchemaSnapshot.TableInfo bestTable = null;
         SchemaSnapshot.ColumnInfo bestCol = null;
@@ -469,51 +497,39 @@ public class StructuredAnalyticalIntentService {
 
         if (bestTable != null && bestCol != null && !tie) {
             return new ResolvedAnalyticalRequest.Binding(
-                    candidateTerm.trim(),
-                    bestTable.schema(),
-                    bestTable.name(),
-                    bestCol.name(),
-                    bestCol.jdbcType() == null ? "VARCHAR" : bestCol.jdbcType(),
-                    "DIMENSION",
-                    null
+                    candidateTerm.trim(), bestTable.schema(), bestTable.name(), bestCol.name(),
+                    bestCol.jdbcType() == null ? "VARCHAR" : bestCol.jdbcType(), "DIMENSION", null
             );
         }
         return null;
     }
 
-    private Set<String> collectReachableTables(ResolvedAnalyticalRequest base, SchemaSnapshot snapshot) {
-        Set<String> boundTables = new LinkedHashSet<>();
+    private Set<String> collectReachableTables(
+            ResolvedAnalyticalRequest base,
+            SchemaSnapshot snapshot,
+            SchemaGraphService.SchemaGraph graph
+    ) {
+        Set<String> seeds = new LinkedHashSet<>();
         for (var m : base.measures()) {
-            if (m.table() != null && !m.table().isBlank()) boundTables.add(m.table().toLowerCase(Locale.ROOT));
+            if (m.table() != null && !m.table().isBlank()) seeds.add(m.table().toLowerCase(Locale.ROOT));
         }
         for (var d : base.dimensions()) {
-            if (d.table() != null && !d.table().isBlank()) boundTables.add(d.table().toLowerCase(Locale.ROOT));
+            if (d.table() != null && !d.table().isBlank()) seeds.add(d.table().toLowerCase(Locale.ROOT));
         }
-        Set<String> reachable = new LinkedHashSet<>(boundTables);
+        if (graph != null && !seeds.isEmpty()) {
+            return graph.reachableTables(seeds, 2);
+        }
         if (snapshot != null && snapshot.foreignKeys() != null) {
+            Set<String> reachable = new LinkedHashSet<>(seeds);
             for (var fk : snapshot.foreignKeys()) {
                 String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
                 String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
-                if (boundTables.contains(src) && !tgt.isBlank()) reachable.add(tgt);
-                if (boundTables.contains(tgt) && !src.isBlank()) reachable.add(src);
+                if (seeds.contains(src) && !tgt.isBlank()) reachable.add(tgt);
+                if (seeds.contains(tgt) && !src.isBlank()) reachable.add(src);
             }
+            return reachable;
         }
-        return reachable;
-    }
-
-    private boolean asksForTimeBreakdown(String question) {
-        return question != null && EXPLICIT_TIME_REQUEST_PATTERN.matcher(question).find();
-    }
-
-    private String inferGranularityFromQuestion(String question) {
-        if (question == null) return "NONE";
-        String q = question.toLowerCase(Locale.ROOT);
-        if (q.contains("daily") || q.contains("per day") || q.contains("by day")) return "DAY";
-        if (q.contains("weekly") || q.contains("per week") || q.contains("by week")) return "WEEK";
-        if (q.contains("monthly") || q.contains("per month") || q.contains("by month")) return "MONTH";
-        if (q.contains("quarterly") || q.contains("per quarter") || q.contains("by quarter")) return "QUARTER";
-        if (q.contains("yearly") || q.contains("annual") || q.contains("per year") || q.contains("by year")) return "YEAR";
-        return "NONE";
+        return seeds;
     }
 
     private Integer parseTopN(JsonNode topNode) {

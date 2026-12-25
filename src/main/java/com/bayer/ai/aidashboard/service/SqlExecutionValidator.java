@@ -51,6 +51,9 @@ public class SqlExecutionValidator {
                 } catch (SQLException ignored) {
                 }
             }
+        } catch (SQLException e) {
+            log.warn("SQL planning failed for connection={} [SQLSTATE={}]: {}", connectionId, e.getSQLState(), e.getMessage());
+            return ValidationResult.failure("Database planning unavailable or failed [SQLSTATE=" + e.getSQLState() + "]: " + e.getMessage());
         } catch (Exception e) {
             log.warn("SQL planning failed for connection={}: {}", connectionId, e.getMessage());
             return ValidationResult.failure("Database planning unavailable or failed: " + e.getMessage());

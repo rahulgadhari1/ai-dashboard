@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -27,31 +29,49 @@ public class SemanticConceptCoverageService {
             "time", "date", "month", "monthly", "year", "yearly",
             "quarter", "quarterly", "week", "weekly", "day", "daily", "period", "timestamp"
     );
-    private static final Set<String> DERIVED_MEASURE_STEMS = Set.of(
-            "expir", "expiry", "aged", "aging", "velocity", "deficit",
-            "shortage", "backlog", "runrate", "coverage", "turnover", "risk"
-    );
-    private static final Set<String> SCHEMA_TEMPORAL_MARKERS = Set.of(
-            "expir", "expiry", "expiration", "date", "time", "timestamp", "at"
+    private static final Set<String> DERIVABLE_CALC_TOKENS = Set.of(
+            "ratio", "rate", "return", "roas", "roi", "ctr", "margin", "share", "contribution", "velocity", "efficiency"
     );
 
     private final ChatClient chatClient;
     private final ObjectMapper mapper;
     private final SchemaKnowledgeService knowledge;
+    private final SchemaGraphService schemaGraphService;
+    private final MetricRegistry metricRegistry;
 
     public SemanticConceptCoverageService(ChatClient chatClient, ObjectMapper mapper) {
-        this(chatClient, mapper, null);
+        this(chatClient, mapper, null, new SchemaGraphService(), new NoopMetricRegistry());
+    }
+
+    public SemanticConceptCoverageService(
+            ChatClient chatClient,
+            ObjectMapper mapper,
+            @Nullable SchemaKnowledgeService knowledge,
+            @Nullable SchemaGraphService schemaGraphService,
+            @Nullable MetricRegistry metricRegistry
+    ) {
+        this.chatClient = chatClient;
+        this.mapper = mapper;
+        this.knowledge = knowledge;
+        this.schemaGraphService = schemaGraphService == null ? new SchemaGraphService() : schemaGraphService;
+        this.metricRegistry = metricRegistry == null ? new NoopMetricRegistry() : metricRegistry;
     }
 
     @Autowired
     public SemanticConceptCoverageService(
             ChatClient chatClient,
             ObjectMapper mapper,
-            SchemaKnowledgeService knowledge
+            @Nullable SchemaKnowledgeService knowledge,
+            @Nullable SchemaGraphService schemaGraphService,
+            @Nullable ObjectProvider<MetricRegistry> metricRegistryProvider
     ) {
-        this.chatClient = chatClient;
-        this.mapper = mapper;
-        this.knowledge = knowledge;
+        this(
+                chatClient,
+                mapper,
+                knowledge,
+                schemaGraphService,
+                metricRegistryProvider == null ? null : metricRegistryProvider.getIfAvailable(NoopMetricRegistry::new)
+        );
     }
 
     public CoverageResult check(ResolvedAnalyticalRequest resolved) {
@@ -153,7 +173,8 @@ public class SemanticConceptCoverageService {
                             || ("dimensions".equals(key) && hasTimeRequirement && isTemporalConcept(conceptText))
                             || ("measures".equals(key) && matchesApproved(boundCalculations, conceptText))
                             || ("calculations".equals(key) && matchesApproved(boundMeasures, conceptText))
-                            || ("measures".equals(key) && isSchemaDerivableMeasure(resolved, boundMeasures, conceptText));
+                            || ("measures".equals(key) && isRegistryOrSchemaDerivableMeasure(resolved, boundMeasures, conceptText))
+                            || ("calculations".equals(key) && isDerivableCalculation(resolved, boundMeasures, conceptText));
                     if (!covered) {
                         missing.add(key + ": " + conceptText);
                     }
@@ -189,70 +210,81 @@ public class SemanticConceptCoverageService {
         }
     }
 
-    private boolean isSchemaDerivableMeasure(
+    private boolean isDerivableCalculation(
             ResolvedAnalyticalRequest resolved,
             Set<String> boundMeasures,
             String conceptText
     ) {
-        if (knowledge == null || boundMeasures.isEmpty()) {
+        if (boundMeasures.isEmpty()) {
             return false;
         }
-        Set<String> candTokens = singularTokens(normalize(conceptText));
-        if (candTokens.isEmpty()) {
-            return false;
+        if (metricRegistry.find(resolved.connectionId(), resolved.schemaFingerprint(), conceptText).isPresent()) {
+            return true;
         }
-        boolean hasDerivedStem = candTokens.stream().anyMatch(token ->
-                DERIVED_MEASURE_STEMS.stream().anyMatch(token::startsWith));
-        if (!hasDerivedStem) {
-            return false;
+        Set<String> tokens = singularTokens(normalize(conceptText));
+        if (tokens.stream().anyMatch(DERIVABLE_CALC_TOKENS::contains)) {
+            log.debug("Allowing derivable calculation '{}' over {} bound measures", conceptText, boundMeasures.size());
+            return true;
         }
+        return false;
+    }
 
+    private boolean isRegistryOrSchemaDerivableMeasure(
+            ResolvedAnalyticalRequest resolved,
+            Set<String> boundMeasures,
+            String conceptText
+    ) {
+        if (boundMeasures.isEmpty()) {
+            return false;
+        }
+        if (metricRegistry.find(resolved.connectionId(), resolved.schemaFingerprint(), conceptText).isPresent()) {
+            return true;
+        }
+        if (knowledge == null) {
+            return false;
+        }
         SchemaSnapshot snapshot = knowledge.current(resolved.connectionId());
         if (snapshot == null || snapshot.tables() == null || snapshot.tables().isEmpty()) {
             return false;
         }
 
-        Set<String> reachableTables = new LinkedHashSet<>();
+        Set<String> seeds = new LinkedHashSet<>();
         for (var m : resolved.measures()) {
-            if (m.table() != null && !m.table().isBlank()) {
-                reachableTables.add(m.table().toLowerCase(Locale.ROOT));
-            }
+            if (m.table() != null && !m.table().isBlank()) seeds.add(m.table().toLowerCase(Locale.ROOT));
         }
         for (var d : resolved.dimensions()) {
-            if (d.table() != null && !d.table().isBlank()) {
-                reachableTables.add(d.table().toLowerCase(Locale.ROOT));
-            }
+            if (d.table() != null && !d.table().isBlank()) seeds.add(d.table().toLowerCase(Locale.ROOT));
         }
-        if (snapshot.foreignKeys() != null) {
-            for (var fk : snapshot.foreignKeys()) {
-                String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
-                String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
-                if (reachableTables.contains(src) && !tgt.isBlank()) reachableTables.add(tgt);
-                if (reachableTables.contains(tgt) && !src.isBlank()) reachableTables.add(src);
+        SchemaGraphService.SchemaGraph graph = schemaGraphService.build(snapshot);
+        Set<String> reachableTables = seeds.isEmpty() ? Set.of() : graph.reachableTables(seeds, 2);
+
+        Set<String> candTokens = singularTokens(normalize(conceptText));
+        if (candTokens.isEmpty()) {
+            return false;
+        }
+
+        Set<String> schemaTokens = new LinkedHashSet<>();
+        boolean hasNumericProfile = false;
+        boolean hasTemporalProfile = false;
+        for (var entry : graph.profiles().entrySet()) {
+            if (!reachableTables.isEmpty() && !reachableTables.contains(entry.getKey())) {
+                continue;
+            }
+            SchemaGraphService.TableProfile profile = entry.getValue();
+            if (!profile.numericColumns().isEmpty()) hasNumericProfile = true;
+            if (!profile.temporalColumns().isEmpty()) hasTemporalProfile = true;
+            for (String col : profile.numericColumns()) {
+                schemaTokens.addAll(singularTokens(normalize(col)));
+            }
+            for (String col : profile.temporalColumns()) {
+                schemaTokens.addAll(singularTokens(normalize(col)));
             }
         }
 
-        for (var table : snapshot.tables()) {
-            if (table.name() == null || (!reachableTables.isEmpty()
-                    && !reachableTables.contains(table.name().toLowerCase(Locale.ROOT)))) {
-                continue;
-            }
-            if (table.columns() == null) {
-                continue;
-            }
-            for (var col : table.columns()) {
-                String colNorm = normalize(col.name());
-                String typeNorm = col.jdbcType() == null ? "" : col.jdbcType().toUpperCase(Locale.ROOT);
-                boolean matchesStem = candTokens.stream().anyMatch(token ->
-                        colNorm.contains(token) || token.contains(colNorm));
-                boolean isTemporalCol = typeNorm.contains("DATE") || typeNorm.contains("TIME")
-                        || SCHEMA_TEMPORAL_MARKERS.stream().anyMatch(colNorm::contains);
-                if (matchesStem || (candTokens.stream().anyMatch(t -> t.startsWith("expir")) && isTemporalCol)) {
-                    log.debug("Allowing derivable measure '{}' via schema column {}.{}",
-                            conceptText, table.name(), col.name());
-                    return true;
-                }
-            }
+        boolean hasTokenOverlap = candTokens.stream().anyMatch(schemaTokens::contains);
+        if (hasNumericProfile && hasTemporalProfile && hasTokenOverlap) {
+            log.debug("Allowing structurally derivable measure '{}' via matching schema column tokens", conceptText);
+            return true;
         }
         return false;
     }

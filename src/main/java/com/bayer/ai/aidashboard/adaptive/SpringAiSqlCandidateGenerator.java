@@ -1,20 +1,61 @@
 package com.bayer.ai.aidashboard.adaptive;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Component
 @Slf4j
-@RequiredArgsConstructor
 public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
+
     private final ChatClient chatClient;
+    private final SchemaGraphService schemaGraphService;
+    private final MetricRegistry metricRegistry;
+    private final TemporalContractAdapter temporalContractAdapter;
+
+    public SpringAiSqlCandidateGenerator(ChatClient chatClient) {
+        this(chatClient, new SchemaGraphService(), new NoopMetricRegistry());
+    }
+
+    public SpringAiSqlCandidateGenerator(
+            ChatClient chatClient,
+            @Nullable SchemaGraphService schemaGraphService,
+            @Nullable MetricRegistry metricRegistry
+    ) {
+        this.chatClient = chatClient;
+        this.schemaGraphService = schemaGraphService == null ? new SchemaGraphService() : schemaGraphService;
+        this.metricRegistry = metricRegistry == null ? new NoopMetricRegistry() : metricRegistry;
+        this.temporalContractAdapter = new TemporalContractAdapter(new TemporalContractExtractor());
+    }
+
+    @Autowired
+    public SpringAiSqlCandidateGenerator(
+            ChatClient chatClient,
+            @Nullable SchemaGraphService schemaGraphService,
+            @Nullable ObjectProvider<MetricRegistry> metricRegistryProvider,
+            @Nullable ObjectProvider<TemporalContractAdapter> temporalContractAdapterProvider
+    ) {
+        this.chatClient = chatClient;
+        this.schemaGraphService = schemaGraphService == null ? new SchemaGraphService() : schemaGraphService;
+        this.metricRegistry = metricRegistryProvider == null
+                ? new NoopMetricRegistry()
+                : metricRegistryProvider.getIfAvailable(NoopMetricRegistry::new);
+        this.temporalContractAdapter = temporalContractAdapterProvider == null
+                ? new TemporalContractAdapter(new TemporalContractExtractor())
+                : temporalContractAdapterProvider.getIfAvailable(
+                () -> new TemporalContractAdapter(new TemporalContractExtractor()));
+    }
 
     @Override
     public String generate(String question, SchemaSnapshot schema,
@@ -32,7 +73,10 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             throw new IllegalArgumentException("Semantic bindings unresolved or schema changed");
         }
 
-        Set<String> relevantTables = collectRelevantTables(schema, resolved);
+        AnalyticalTemporalContract temporalContract = temporalContractAdapter.resolve(resolved);
+        SchemaGraphService.SchemaGraph graph = schemaGraphService.build(schema);
+        Set<String> relevantTables = collectRelevantTables(schema, resolved, graph);
+
         List<SchemaSnapshot.TableInfo> tablesToInclude = relevantTables.isEmpty()
                 ? schema.tables()
                 : schema.tables().stream()
@@ -42,52 +86,76 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             tablesToInclude = schema.tables();
         }
 
+        Map<String, Set<String>> allowlistByTable = new LinkedHashMap<>();
         StringBuilder catalog = new StringBuilder();
         for (var t : tablesToInclude) {
-            catalog.append(t.schema() == null ? "" : t.schema() + ".")
-                    .append(t.name())
-                    .append(" (");
-            for (var c : t.columns()) {
-                catalog.append(c.name()).append(':').append(c.jdbcType()).append(", ");
+            String tableKey = normalizeTableKey(t.schema(), t.name());
+            Set<String> cols = new LinkedHashSet<>();
+            catalog.append(tableKey).append(" (");
+            if (t.columns() != null) {
+                for (var c : t.columns()) {
+                    if (c.name() == null || c.name().isBlank()) continue;
+                    cols.add(c.name().toLowerCase(Locale.ROOT));
+                    catalog.append(c.name()).append(':').append(c.jdbcType()).append(", ");
+                }
             }
             catalog.append(")\n");
+            allowlistByTable.put(tableKey, cols);
         }
 
-        List<SchemaSnapshot.ForeignKeyInfo> relevantFks = relevantTables.isEmpty() || schema.foreignKeys() == null
-                ? schema.foreignKeys()
+        List<SchemaSnapshot.ForeignKeyInfo> relevantFks = schema.foreignKeys() == null
+                ? List.of()
                 : schema.foreignKeys().stream()
                 .filter(fk -> fk.sourceTable() != null && fk.targetTable() != null
-                        && relevantTables.contains(fk.sourceTable().toLowerCase(Locale.ROOT))
-                        && relevantTables.contains(fk.targetTable().toLowerCase(Locale.ROOT)))
+                        && hasTable(allowlistByTable, fk.sourceTable())
+                        && hasTable(allowlistByTable, fk.targetTable()))
                 .toList();
+
+        String allowlistBlock = allowlistByTable.entrySet().stream()
+                .map(e -> e.getKey() + " -> [" + String.join(", ", e.getValue()) + "]")
+                .collect(Collectors.joining("\n"));
+
+        String bucketDirective = temporalContract.requiresTimeBucketing()
+                ? "Honor the requested time-series buckets in SEMANTIC PLAN."
+                : "When no time-series bucket is requested, do NOT use DATE_TRUNC, EXTRACT, date_part, strftime, or to_char in GROUP BY or SELECT projections; only use date comparisons in WHERE/CASE when filtering.";
+
+        String lookbackDirective = temporalContract.hasLookbackWindows()
+                ? "Apply rolling/horizon lookback windows as predicate filters (WHERE/HAVING) rather than forcing time-bucketed GROUP BY columns unless requested."
+                : "";
+
+        String dialectDateRule = dialectDateArithmeticRule(schema.dialect());
 
         String systemPrompt = """
                 Generate exactly one read-only SELECT statement for the supplied database dialect.
-                Use only tables, columns, and foreign keys present in SCHEMA and FOREIGN KEYS.
-                Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC PLAN.
-                When TIME is empty, do NOT add DATE_TRUNC, EXTRACT, date_part, strftime, to_char, or time columns to SELECT or GROUP BY.
-                Do NOT join extra tables beyond those needed for VERIFIED DIMENSIONS, VERIFIED MEASURES, FILTERS, and their direct foreign-key bridges.
-                For ranked or top-N queries, compute all aggregates in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE that projects every rank alias alongside the grain and measure columns, and filter/order on those aliases in the outer query. Never put window functions in WHERE or reference a rank alias outside its defining CTE.
-                Aggregate independent facts at compatible grains before joining across tables.
-                Ratios must divide aggregated numerator by aggregated denominator, with zero protection (e.g. NULLIF(..., 0)).
-                For contribution, share, or percentage-of-total questions, compute each group's share against the overall total across all rows using a window sum or total subquery/CTE (e.g. 100.0 * agg_val / NULLIF(SUM(agg_val) OVER (), 0)), and never divide a grouped aggregate by the same grouped aggregate.
-                Only return UNRESOLVED if a required measure or core entity is completely missing from SCHEMA or cannot be joined.
+                STRICT SCHEMA LOCK:
+                - Use ONLY tables in ALLOWED_TABLES and columns in ALLOWED_COLUMNS.
+                - Every qualified reference (alias.col) MUST exist on that exact underlying table or CTE.
+                - Every JOIN MUST use FOREIGN_KEYS or matching *_id keys; never join unrelated IDs (e.g. campaign_id to product_id) or write correlated subqueries in WHERE.
+                - Never copy a column from one fact table onto another fact table.
+                - Aggregate independent facts in separate CTEs at their compatible grain before joining.
+                - Never compute a ratio with identical numerator and denominator (e.g. x / NULLIF(x, 0)).
+                - Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC PLAN.
+                """ + bucketDirective + "\n"
+                + (lookbackDirective.isBlank() ? "" : lookbackDirective + "\n")
+                + dialectDateRule + "\n"
+                + """
+                Every non-aggregated column in a SELECT with GROUP BY must appear in GROUP BY (or use an aggregate/window function).
+                Do NOT use window RANGE BETWEEN INTERVAL frames.
+                For ranked or top-N queries, compute aggregates in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE, and filter/order in the outer query.
+                Only return UNRESOLVED if a required concept cannot be represented with ALLOWED_COLUMNS and FOREIGN_KEYS.
                 Return SQL only. No markdown code fences. No trailing semicolon.
                 """;
 
-        String lowerQuestion = question == null ? "" : question.toLowerCase(Locale.ROOT);
-        String extraHint = (lowerQuestion.contains("contribut") || lowerQuestion.contains("share") || lowerQuestion.contains("percent"))
-                ? "\nCONTRIBUTION HINT: Include a percentage share column relative to the grand total across all groups (never agg / agg within the same group)."
-                : "";
-
         String userPrompt = "DIALECT: " + schema.dialect()
+                + "\nALLOWED_TABLES:\n" + String.join(", ", allowlistByTable.keySet())
+                + "\nALLOWED_COLUMNS:\n" + allowlistBlock
                 + "\nSCHEMA:\n" + catalog
-                + "\nFOREIGN KEYS:\n" + relevantFks
+                + "\nFOREIGN_KEYS:\n" + relevantFks
                 + "\nSEMANTIC PLAN:\n" + semanticPrompt
-                + extraHint
+                + formatMetricGuidance(resolved, question)
                 + (examples == null || examples.isEmpty() ? "" : "\nAPPROVED SQL EXAMPLES:\n" + examples)
                 + "\nQUESTION:\n" + question
-                + "\nPREVIOUS VALIDATION ERROR:\n" + (diagnostic == null ? "" : diagnostic);
+                + (diagnostic == null || diagnostic.isBlank() ? "" : "\nREPAIR_CONSTRAINTS:\n" + diagnostic);
 
         log.info("Sending SQL prompt to LLM. connection={}, fingerprint={}, tables={}/{}, question='{}'",
                 resolved.connectionId(), resolved.schemaFingerprint(),
@@ -103,8 +171,6 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 resolved.connectionId(), response == null ? 0 : response.length());
 
         if (response == null || response.isBlank()) {
-            log.error("SQL candidate generation returned an empty response. connection={}, fingerprint={}",
-                    resolved.connectionId(), resolved.schemaFingerprint());
             throw new IllegalStateException("SQL candidate generation returned an empty response");
         }
 
@@ -114,8 +180,6 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 .trim();
 
         if ("UNRESOLVED".equalsIgnoreCase(cleaned)) {
-            log.warn("SQL candidate generation returned UNRESOLVED. connection={}, fingerprint={}, measures={}, dimensions={}",
-                    resolved.connectionId(), resolved.schemaFingerprint(), resolved.measures(), resolved.dimensions());
             throw new IllegalStateException("SQL candidate generation returned UNRESOLVED");
         }
 
@@ -123,7 +187,38 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         return cleaned;
     }
 
-    private Set<String> collectRelevantTables(SchemaSnapshot schema, ResolvedAnalyticalRequest resolved) {
+    private boolean hasTable(Map<String, Set<String>> allowlistByTable, String tableName) {
+        String lower = tableName.toLowerCase(Locale.ROOT);
+        return allowlistByTable.keySet().stream().anyMatch(k -> k.endsWith("." + lower) || k.equals(lower));
+    }
+
+    private String formatMetricGuidance(ResolvedAnalyticalRequest resolved, String question) {
+        String guidance = metricRegistry.promptGuidance(
+                resolved.connectionId(), resolved.schemaFingerprint(), question
+        );
+        return (guidance == null || guidance.isBlank()) ? "" : "\n" + guidance;
+    }
+
+    private String normalizeTableKey(String schema, String table) {
+        String t = table == null ? "" : table.toLowerCase(Locale.ROOT).trim();
+        if (schema == null || schema.isBlank()) return t;
+        return schema.toLowerCase(Locale.ROOT).trim() + "." + t;
+    }
+
+    private String dialectDateArithmeticRule(String dialect) {
+        String d = dialect == null ? "" : dialect.toLowerCase(Locale.ROOT);
+        if (d.contains("postgres")) {
+            return "In PostgreSQL, subtracting two DATE columns returns an INTEGER (days), not an INTERVAL. "
+                    + "Compare DATE columns against CURRENT_DATE +/- INTERVAL 'N days' or compare (date_col - CURRENT_DATE) against an integer.";
+        }
+        return "Match date arithmetic operand types to the target SQL dialect.";
+    }
+
+    private Set<String> collectRelevantTables(
+            SchemaSnapshot schema,
+            ResolvedAnalyticalRequest resolved,
+            SchemaGraphService.SchemaGraph graph
+    ) {
         Set<String> boundTables = new LinkedHashSet<>();
         for (var b : resolved.dimensions()) {
             if (b.table() != null && !b.table().isBlank()) boundTables.add(b.table().toLowerCase(Locale.ROOT));
@@ -131,18 +226,33 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         for (var b : resolved.measures()) {
             if (b.table() != null && !b.table().isBlank()) boundTables.add(b.table().toLowerCase(Locale.ROOT));
         }
-        if (boundTables.isEmpty() || schema.foreignKeys() == null) {
-            return boundTables;
+        for (var f : resolved.filters()) {
+            String colTable = resolveFilterTable(resolved, f.dimensionTerm());
+            if (colTable != null) boundTables.add(colTable.toLowerCase(Locale.ROOT));
+        }
+        if (boundTables.isEmpty()) return boundTables;
+        if (graph != null && !graph.adjacency().isEmpty()) {
+            return graph.reachableTables(boundTables, 2);
         }
         Set<String> relevant = new LinkedHashSet<>(boundTables);
-        for (var fk : schema.foreignKeys()) {
-            String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
-            String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
-            if (!src.isBlank() && !tgt.isBlank() && boundTables.contains(src) && boundTables.contains(tgt)) {
-                relevant.add(src);
-                relevant.add(tgt);
+        if (schema.foreignKeys() != null) {
+            for (var fk : schema.foreignKeys()) {
+                String src = fk.sourceTable() == null ? "" : fk.sourceTable().toLowerCase(Locale.ROOT);
+                String tgt = fk.targetTable() == null ? "" : fk.targetTable().toLowerCase(Locale.ROOT);
+                if (!src.isBlank() && !tgt.isBlank() && (boundTables.contains(src) || boundTables.contains(tgt))) {
+                    relevant.add(src);
+                    relevant.add(tgt);
+                }
             }
         }
         return relevant;
+    }
+
+    private String resolveFilterTable(ResolvedAnalyticalRequest resolved, String dimensionTerm) {
+        if (dimensionTerm == null) return null;
+        for (var d : resolved.dimensions()) {
+            if (dimensionTerm.equalsIgnoreCase(d.businessTerm())) return d.table();
+        }
+        return null;
     }
 }

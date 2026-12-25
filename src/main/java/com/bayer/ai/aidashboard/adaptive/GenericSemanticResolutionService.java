@@ -20,6 +20,10 @@ public class GenericSemanticResolutionService {
             "date", "time", "month", "year", "quarter", "week", "day", "timestamp"
     );
 
+    private static final Set<String> RATIO_TRIGGERS = Set.of(
+            "ratio", "rate", "return", "roas", "roi", "ctr", "efficiency"
+    );
+
     private final SchemaKnowledgeService knowledge;
     private final SemanticDefinitionRepository definitions;
 
@@ -205,7 +209,6 @@ public class GenericSemanticResolutionService {
                 }
             }
 
-            // Generic FK-connected dimension fallback ONLY for non-numeric columns not already bound as measures.
             if (!measures.isEmpty() && dimensions.isEmpty()) {
                 Set<String> measureTablesForFallback = new LinkedHashSet<>();
                 for (var m : measures) {
@@ -225,6 +228,22 @@ public class GenericSemanticResolutionService {
                                         token, match.table(), match.column());
                             });
                 }
+            }
+
+            // Generic ratio synthesis when a question asks for ratios/rates/returns over >= 2 matched measures.
+            if (calculations.isEmpty() && measures.size() >= 2
+                    && questionTokens.stream().anyMatch(RATIO_TRIGGERS::contains)) {
+                ResolvedAnalyticalRequest.Binding num = measures.get(0);
+                ResolvedAnalyticalRequest.Binding den = measures.get(1);
+                calculations.add(new ResolvedAnalyticalRequest.Calculation(
+                        "derived_ratio",
+                        "DIVIDE",
+                        num.businessTerm(),
+                        den.businessTerm(),
+                        "NULL"
+                ));
+                log.debug("Synthesized generic DIVIDE calculation between '{}' and '{}'",
+                        num.businessTerm(), den.businessTerm());
             }
 
             Set<String> measureTerms = new HashSet<>();
@@ -335,16 +354,25 @@ public class GenericSemanticResolutionService {
             List<ResolvedAnalyticalRequest.Binding> measures,
             String singularToken
     ) {
-        if (snapshot.tables() == null) {
+        if (snapshot.tables() == null || snapshot.tables().isEmpty()) {
             return Optional.empty();
         }
         List<ResolvedAnalyticalRequest.Binding> matches = new ArrayList<>();
         for (var table : snapshot.tables()) {
-            if (table.name() != null && !reachableTables.isEmpty()
-                    && !reachableTables.contains(table.name().toLowerCase(Locale.ROOT))) {
+            if (table.name() == null || table.name().isBlank()) {
+                continue;
+            }
+            String tableLower = table.name().toLowerCase(Locale.ROOT);
+            if (!reachableTables.isEmpty() && !reachableTables.contains(tableLower)) {
+                continue;
+            }
+            if (table.columns() == null) {
                 continue;
             }
             for (var col : table.columns()) {
+                if (col.name() == null || col.name().isBlank()) {
+                    continue;
+                }
                 String lowerCol = col.name().toLowerCase(Locale.ROOT);
                 if (lowerCol.equals("id") || lowerCol.endsWith("_id") || lowerCol.endsWith("_key")) {
                     continue;

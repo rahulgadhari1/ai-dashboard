@@ -1,7 +1,10 @@
 package com.bayer.ai.aidashboard.adaptive;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -17,14 +20,16 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class AdaptiveSqlOrchestrator {
 
-    private static final int MAX_ATTEMPTS = 2;
+    private static final Pattern MISSING_COL_PATTERN = Pattern.compile(
+            "(?i)column\\s+([a-z0-9_.]+)\\s+does not exist"
+    );
 
     private static final Pattern WINDOW_IN_WHERE_PATTERN = Pattern.compile(
             "(?is)\\bwhere\\b[^;]*\\b(?:rank|dense_rank|row_number|ntile)\\s*\\([^)]*\\)\\s*over\\s*\\("
@@ -47,6 +52,9 @@ public class AdaptiveSqlOrchestrator {
                     + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
     );
 
+    @Value("${dashboard.adaptive.max-attempts:2}")
+    private int maxAttempts = 2;
+
     private final SchemaKnowledgeService knowledge;
     private final DatabaseConnectionRegistry connections;
     private final DialectRegistry dialects;
@@ -58,12 +66,51 @@ public class AdaptiveSqlOrchestrator {
     private final StructuredAnalyticalIntentService structuredIntent;
     private final AnalyticalSqlAstValidator analyticalAst;
     private final SqlCandidateGenerator generator;
+    private final TemporalContractAdapter temporalContractAdapter;
+    private final SqlPipelineGuard pipelineGuard;
+
+    @Autowired
+    public AdaptiveSqlOrchestrator(
+            SchemaKnowledgeService knowledge,
+            DatabaseConnectionRegistry connections,
+            DialectRegistry dialects,
+            SqlValidationGateway validation,
+            SqlLearningRepository memory,
+            GenericSemanticResolutionService semanticResolver,
+            SemanticPlanPromptService semanticPrompts,
+            SemanticConceptCoverageService conceptCoverage,
+            StructuredAnalyticalIntentService structuredIntent,
+            AnalyticalSqlAstValidator analyticalAst,
+            SqlCandidateGenerator generator,
+            @Nullable ObjectProvider<TemporalContractAdapter> temporalContractAdapterProvider,
+            @Nullable ObjectProvider<SqlPipelineGuard> pipelineGuardProvider
+    ) {
+        this.knowledge = knowledge;
+        this.connections = connections;
+        this.dialects = dialects;
+        this.validation = validation;
+        this.memory = memory;
+        this.semanticResolver = semanticResolver;
+        this.semanticPrompts = semanticPrompts;
+        this.conceptCoverage = conceptCoverage;
+        this.structuredIntent = structuredIntent;
+        this.analyticalAst = analyticalAst;
+        this.generator = generator;
+        this.temporalContractAdapter = temporalContractAdapterProvider == null
+                ? new TemporalContractAdapter(new TemporalContractExtractor())
+                : temporalContractAdapterProvider.getIfAvailable(
+                () -> new TemporalContractAdapter(new TemporalContractExtractor()));
+        this.pipelineGuard = pipelineGuardProvider == null
+                ? new SqlPipelineGuard()
+                : pipelineGuardProvider.getIfAvailable(SqlPipelineGuard::new);
+    }
 
     public String generate(String connectionId, String question) {
         if (question == null || question.isBlank()) {
             throw new IllegalArgumentException("Question required");
         }
 
+        int effectiveMaxAttempts = Math.max(1, maxAttempts);
         long startNs = System.nanoTime();
         SchemaSnapshot snapshot = knowledge.current(connectionId);
 
@@ -77,9 +124,11 @@ public class AdaptiveSqlOrchestrator {
 
         conceptCoverage.check(resolved).requireComplete();
 
+        AnalyticalTemporalContract temporalContract = temporalContractAdapter.resolve(resolved);
         String requirements = semanticPrompts.build(resolved);
 
-        boolean allowTimeExamples = !resolved.timeRequirements().isEmpty()
+        boolean allowTimeExamples = temporalContract.requiresTimeBucketing()
+                || !resolved.timeRequirements().isEmpty()
                 || asksForTimeBreakdown(question);
 
         List examples = allowTimeExamples
@@ -121,24 +170,26 @@ public class AdaptiveSqlOrchestrator {
 
         log.info(
                 "Adaptive SQL generation started. connection={}, fingerprint={}, "
-                        + "dimensions={}, measures={}, calculations={}, examples={}, failureHints={}",
+                        + "dimensions={}, measures={}, calculations={}, timeBuckets={}, lookbackWindows={}, examples={}, failureHints={}",
                 connectionId,
                 snapshot.fingerprint(),
                 resolved.dimensions().size(),
                 resolved.measures().size(),
                 resolved.calculations().size(),
+                temporalContract.timeBuckets().size(),
+                temporalContract.lookbackWindows().size(),
                 examples.size(),
                 uniqueHints.size()
         );
 
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            if (!knowledge.current(connectionId).fingerprint().equals(snapshot.fingerprint())) {
+        for (int attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
+            SchemaSnapshot latestSnapshot = knowledge.current(connectionId);
+            if (!latestSnapshot.fingerprint().equals(snapshot.fingerprint())) {
                 throw new IllegalStateException("Schema changed during SQL generation");
             }
 
-            log.info("Adaptive SQL generation attempt {}/{}", attempt, MAX_ATTEMPTS);
+            log.info("Adaptive SQL generation attempt {}/{}", attempt, effectiveMaxAttempts);
 
-            // Omit stale few-shot examples on repair attempts so biased SQL does not anchor retries.
             List attemptExamples = attempt == 1 ? examples : List.of();
 
             String sql = generator.generateResolved(
@@ -163,8 +214,42 @@ public class AdaptiveSqlOrchestrator {
                 break;
             }
 
+            List<SqlPipelineIssue> guardIssues = pipelineGuard.check(snapshot, resolved, temporalContract, normalizedSql);
+            SqlPipelineIssue fatalIssue = guardIssues.stream()
+                    .filter(issue -> !issue.retryable())
+                    .findFirst()
+                    .orElse(null);
+
+            if (fatalIssue != null) {
+                String fatalMsg = formatPipelineIssue(fatalIssue);
+                recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question,
+                        normalizedSql, "FAILED", fatalIssue.code().name(), fatalMsg);
+                throw new IllegalStateException("Fatal SQL pipeline issue: " + fatalMsg);
+            }
+
+            if (!guardIssues.isEmpty()) {
+                String issueSummary = guardIssues.stream()
+                        .map(this::formatPipelineIssue)
+                        .collect(Collectors.joining("; "));
+                String categorySignature = "GUARD:" + guardIssues.get(0).code().name();
+                lastFailure = "SQL guard failed: " + issueSummary;
+                recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question,
+                        normalizedSql, "FAILED", guardIssues.get(0).code().name(), lastFailure);
+
+                if (attempt > 1 && categorySignature.equals(lastFailureStageOrType)) {
+                    log.warn("Repair stalled on identical guard issue; aborting. attempt={}, code={}",
+                            attempt, guardIssues.get(0).code());
+                    break;
+                }
+                lastFailureStageOrType = categorySignature;
+                diagnostic = buildRepairDiagnostic(snapshot, schemaLessons, lastFailure);
+                continue;
+            }
+
             try {
-                String validatedSql = validateAndPlanCandidate(connectionId, snapshot, question, resolved, normalizedSql, attempt);
+                String validatedSql = validateAndPlanCandidate(
+                        connectionId, snapshot, question, resolved, temporalContract, normalizedSql, attempt
+                );
                 log.info("SQL validation and database planning passed in {} ms. attempt={}, sha256={}",
                         elapsedMs(startNs), attempt, candidateHash);
 
@@ -178,9 +263,9 @@ public class AdaptiveSqlOrchestrator {
                     if (wrappedSql != null && !wrappedSql.equals(normalizedSql)) {
                         try {
                             log.info("Attempting deterministic DENSE_RANK CTE wrap for plain ranking validator. attempt={}", attempt);
-                            analyticalAst.validate(resolved, wrappedSql);
+                            analyticalAst.validate(resolved, temporalContract, snapshot, wrappedSql);
                             String validatedWrapped = validateAndPlanCandidate(
-                                    connectionId, snapshot, question, resolved, wrappedSql, attempt
+                                    connectionId, snapshot, question, resolved, temporalContract, wrappedSql, attempt
                             );
                             log.info("Deterministic DENSE_RANK CTE wrap passed in {} ms. attempt={}",
                                     elapsedMs(startNs), attempt);
@@ -191,8 +276,6 @@ public class AdaptiveSqlOrchestrator {
                         } catch (RuntimeException wrapEx) {
                             log.warn("Deterministic DENSE_RANK CTE wrap failed validation/planning: {}", wrapEx.getMessage());
                         }
-                    } else {
-                        log.debug("Deterministic DENSE_RANK CTE wrap skipped (no matching ORDER BY ... LIMIT N shape). attempt={}", attempt);
                     }
                 }
 
@@ -205,7 +288,7 @@ public class AdaptiveSqlOrchestrator {
                 }
                 lastFailureStageOrType = categorySignature;
                 lastFailure = currentFailure;
-                diagnostic = buildRepairDiagnostic(schemaLessons, currentFailure);
+                diagnostic = buildRepairDiagnostic(snapshot, schemaLessons, currentFailure);
 
                 log.warn("SQL validation failed. attempt={}, sha256={}, type={}, reason={} | sql={}",
                         attempt, candidateHash, primaryEx.getClass().getSimpleName(), primaryEx.getMessage(), normalizedSql);
@@ -218,6 +301,10 @@ public class AdaptiveSqlOrchestrator {
         );
     }
 
+    private String formatPipelineIssue(SqlPipelineIssue issue) {
+        return issue.code() + " [" + issue.stage() + "]: " + issue.message();
+    }
+
     private boolean asksForTimeBreakdown(String question) {
         return question != null && EXPLICIT_TIME_REQUEST_PATTERN.matcher(question).find();
     }
@@ -227,13 +314,14 @@ public class AdaptiveSqlOrchestrator {
             SchemaSnapshot snapshot,
             String question,
             ResolvedAnalyticalRequest resolved,
+            AnalyticalTemporalContract temporalContract,
             String sql,
             int attempt
     ) {
         preValidateCandidate(sql);
 
         log.info("Running analytical AST validation. attempt={}", attempt);
-        analyticalAst.validate(resolved, sql);
+        analyticalAst.validate(resolved, temporalContract, snapshot, sql);
         log.info("Analytical AST validation passed. attempt={}", attempt);
 
         if (validation instanceof ExistingSqlValidationGateway existing) {
@@ -256,15 +344,8 @@ public class AdaptiveSqlOrchestrator {
         return message != null && message.toLowerCase(Locale.ROOT).contains("rank or dense_rank");
     }
 
-    /**
-     * Generic rewrite: converts a trailing {@code ORDER BY <expr> LIMIT N} query into a
-     * {@code DENSE_RANK() OVER (ORDER BY <expr>)} CTE filtered to {@code rnk <= N}.
-     */
     private String wrapTopOrderLimitWithDenseRank(String sql) {
-        if (sql == null || sql.isBlank()) {
-            return null;
-        }
-        if (RANK_FN_PATTERN.matcher(sql).find() || SET_OP_PATTERN.matcher(sql).find()) {
+        if (sql == null || sql.isBlank() || RANK_FN_PATTERN.matcher(sql).find() || SET_OP_PATTERN.matcher(sql).find()) {
             return null;
         }
         int topLevelDepth = 0;
@@ -282,63 +363,38 @@ public class AdaptiveSqlOrchestrator {
                 inDoubleQuote = !inDoubleQuote;
                 continue;
             }
-            if (inSingleQuote || inDoubleQuote) {
-                continue;
-            }
-            if (ch == '(') {
-                topLevelDepth++;
-            } else if (ch == ')') {
-                topLevelDepth = Math.max(0, topLevelDepth - 1);
-            } else if (topLevelDepth == 0 && regionMatchesWord(sql, i, "order") && hasNextWord(sql, i + 5, "by")) {
+            if (inSingleQuote || inDoubleQuote) continue;
+            if (ch == '(') topLevelDepth++;
+            else if (ch == ')') topLevelDepth = Math.max(0, topLevelDepth - 1);
+            else if (topLevelDepth == 0 && regionMatchesWord(sql, i, "order") && hasNextWord(sql, i + 5, "by")) {
                 lastOrderIdx = i;
             }
         }
-
-        if (lastOrderIdx < 0) {
-            return null;
-        }
+        if (lastOrderIdx < 0) return null;
 
         String prefix = sql.substring(0, lastOrderIdx).stripTrailing();
         String tailCollapsed = sql.substring(lastOrderIdx).replaceAll("\\s+", " ").trim();
-
         Matcher matcher = TRAILING_ORDER_LIMIT_PATTERN.matcher(tailCollapsed);
-        if (!matcher.matches()) {
-            return null;
-        }
+        if (!matcher.matches()) return null;
 
         String orderClause = matcher.group(1).trim();
         String limitValue = matcher.group(2).trim();
-
         String upperPrefix = prefix.toUpperCase(Locale.ROOT);
         if (upperPrefix.startsWith("WITH ")) {
             int lastCteClose = findLastTopLevelCloseParen(prefix);
-            if (lastCteClose < 0) {
-                return null;
-            }
+            if (lastCteClose < 0) return null;
             String cteHeader = prefix.substring(0, lastCteClose + 1);
             String outerSelect = prefix.substring(lastCteClose + 1).strip();
-            if (!outerSelect.toUpperCase(Locale.ROOT).startsWith("SELECT ")) {
-                return null;
-            }
-            return cteHeader
-                    + ", ranked_base AS (\n"
+            if (!outerSelect.toUpperCase(Locale.ROOT).startsWith("SELECT ")) return null;
+            return cteHeader + ", ranked_base AS (\n"
                     + "    SELECT base_q.*, DENSE_RANK() OVER (ORDER BY " + orderClause + ") AS rnk\n"
                     + "    FROM (" + outerSelect + ") base_q\n"
-                    + ")\n"
-                    + "SELECT *\n"
-                    + "FROM ranked_base\n"
-                    + "WHERE rnk <= " + limitValue + "\n"
-                    + "ORDER BY rnk";
+                    + ")\nSELECT * FROM ranked_base WHERE rnk <= " + limitValue + " ORDER BY rnk";
         }
-
         return "WITH ranked_base AS (\n"
                 + "    SELECT base_q.*, DENSE_RANK() OVER (ORDER BY " + orderClause + ") AS rnk\n"
                 + "    FROM (" + prefix + ") base_q\n"
-                + ")\n"
-                + "SELECT *\n"
-                + "FROM ranked_base\n"
-                + "WHERE rnk <= " + limitValue + "\n"
-                + "ORDER BY rnk";
+                + ")\nSELECT * FROM ranked_base WHERE rnk <= " + limitValue + " ORDER BY rnk";
     }
 
     private int findLastTopLevelCloseParen(String text) {
@@ -362,8 +418,7 @@ public class AdaptiveSqlOrchestrator {
 
     private boolean regionMatchesWord(String text, int index, String word) {
         int end = index + word.length();
-        if (end > text.length()) return false;
-        if (!text.regionMatches(true, index, word, 0, word.length())) return false;
+        if (end > text.length() || !text.regionMatches(true, index, word, 0, word.length())) return false;
         boolean prevOk = index == 0 || (!Character.isLetterOrDigit(text.charAt(index - 1)) && text.charAt(index - 1) != '_');
         boolean nextOk = end == text.length() || (!Character.isLetterOrDigit(text.charAt(end)) && text.charAt(end) != '_');
         return prevOk && nextOk;
@@ -386,24 +441,51 @@ public class AdaptiveSqlOrchestrator {
         String lower = message.toLowerCase(Locale.ROOT);
         if (lower.contains("time bucketing")) return "time_bucketing";
         if (lower.contains("rank or dense_rank")) return "missing_rank_fn";
-        if (lower.contains("setoperationlist") && lower.contains("plainselect")) return "jsqlparser_union_cast";
-        if (lower.contains("does not exist") || lower.contains("planning failed")) return "missing_or_out_of_scope_column";
-        if (lower.contains("window functions are not allowed inside where")) return "window_in_where";
+        if (lower.contains("fact-to-fact") || lower.contains("multiplication")) return "fact_multiplication";
+        if (lower.contains("date-interval") || (lower.contains("operator does not exist") && lower.contains("interval"))) {
+            return "date_interval_type_mismatch";
+        }
+        if (lower.contains("unverified join predicate")) return "invalid_join_predicate";
+        if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
+            return "missing_or_out_of_scope_column";
+        }
         return lower.replaceAll("\\s+", " ").trim();
     }
 
-    private String buildRepairDiagnostic(String schemaLessons, String currentFailure) {
+    private String buildRepairDiagnostic(SchemaSnapshot snapshot, String schemaLessons, String currentFailure) {
         StringBuilder sb = new StringBuilder();
         String lower = currentFailure == null ? "" : currentFailure.toLowerCase(Locale.ROOT);
 
+        Matcher badColMatcher = MISSING_COL_PATTERN.matcher(currentFailure == null ? "" : currentFailure);
+        if (badColMatcher.find()) {
+            sb.append("FORBIDDEN_REF: ").append(badColMatcher.group(1)).append(" does not exist. ");
+        }
         if (lower.contains("time bucketing")) {
-            sb.append("MANDATORY FIX: Remove DATE_TRUNC, EXTRACT, date_part, strftime, to_char, and unrequested date/time GROUP BY columns; also remove tables not needed for VERIFIED DIMENSIONS or VERIFIED MEASURES. ");
+            sb.append("MANDATORY FIX: Remove DATE_TRUNC/EXTRACT from GROUP BY and SELECT projections; keep date predicates only in WHERE/CASE. ");
         }
-        if (lower.contains("rank or dense_rank") || lower.contains("ranking") || lower.contains("window functions are not allowed inside where")) {
-            sb.append("MANDATORY FIX: Aggregate measures in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE projecting every rank alias, and filter rank <= N in the outer query. ");
+        if (lower.contains("date-interval") || (lower.contains("operator does not exist") && lower.contains("interval"))) {
+            sb.append("MANDATORY FIX: Use expiry_date <= CURRENT_DATE + INTERVAL '90 days' (never date - CURRENT_DATE < INTERVAL). ");
         }
-        if (lower.contains("does not exist") || lower.contains("planning failed")) {
-            sb.append("MANDATORY FIX: Only reference column aliases explicitly selected in the immediately preceding CTE; define all DENSE_RANK()/RANK() aliases in the same CTE as the columns you filter or order by. ");
+        if (lower.contains("fact-to-fact") || lower.contains("multiplication")) {
+            sb.append("MANDATORY FIX: Pre-aggregate each fact source in separate CTEs before joining; never correlate subqueries on mismatched IDs. ");
+        }
+        if (lower.contains("unverified join predicate")) {
+            sb.append("MANDATORY FIX: Join only via FOREIGN_KEYS or matching *_id columns; never join campaign_id to product_id. ");
+        }
+        if (lower.contains("missing grouping concept")) {
+            sb.append("MANDATORY FIX: Include every requested grouping concept (e.g. campaign_id / campaign_name) in CTE GROUP BY and final SELECT. ");
+        }
+        if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
+            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. ");
+            if (snapshot != null && snapshot.tables() != null) {
+                String compactCols = snapshot.tables().stream()
+                        .limit(10)
+                        .map(t -> t.name() + "(" + (t.columns() == null ? "" : t.columns().stream()
+                                .map(SchemaSnapshot.ColumnInfo::name)
+                                .collect(Collectors.joining(","))) + ")")
+                        .collect(Collectors.joining("; "));
+                sb.append("Schema: ").append(compactCols).append(". ");
+            }
         }
         if (schemaLessons != null && !schemaLessons.isBlank()) {
             sb.append(schemaLessons);
@@ -413,10 +495,6 @@ public class AdaptiveSqlOrchestrator {
             sb.append("Latest error: ").append(currentFailure);
         }
         return sb.toString();
-    }
-
-    private String safeMessage(String msg) {
-        return msg == null ? "" : msg.trim().toLowerCase(Locale.ROOT);
     }
 
     private String canonicalSqlKey(String sql) {
@@ -465,20 +543,16 @@ public class AdaptiveSqlOrchestrator {
         if (sql == null || sql.isBlank()) {
             throw new IllegalArgumentException("SQL candidate cannot be empty");
         }
-
         String normalized = sql.strip()
                 .replaceFirst("(?is)^```(?:sql)?\\s*", "")
                 .replaceFirst("(?s)\\s*```$", "")
                 .strip();
-
         if (normalized.endsWith(";")) {
             normalized = normalized.substring(0, normalized.length() - 1).stripTrailing();
         }
-
         if (normalized.contains(";")) {
             throw new IllegalArgumentException("Multiple SQL statements or internal statement separators are not allowed");
         }
-
         return normalized;
     }
 

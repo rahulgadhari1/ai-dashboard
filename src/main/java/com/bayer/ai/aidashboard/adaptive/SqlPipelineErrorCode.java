@@ -1,0 +1,12 @@
+package com.bayer.ai.aidashboard.adaptive;
+
+public enum SqlPipelineErrorCode {
+    EMPTY_SQL,
+    NON_READ_ONLY,
+    STACKED_STATEMENTS,
+    AST_PARSE_FAILURE,
+    SCHEMA_FINGERPRINT_MISMATCH,
+    UNREQUESTED_TIME_BUCKETING,
+    CONTRACT_VIOLATION,
+    EXECUTION_BUDGET_EXCEEDED
+}

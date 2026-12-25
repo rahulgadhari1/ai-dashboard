@@ -33,6 +33,10 @@ public class LayoutAgentService {
             "MULTI_LINE_CHART", "LINE_CHART", "AREA_CHART"
     );
 
+    private static final Set<String> RATIO_OR_RATE_TOKENS = Set.of(
+            "rate", "ratio", "ctr", "roas", "roi", "pct", "percent", "share", "contribution"
+    );
+
     public DashboardLayout generateLayout(String question, DashboardSummary summary) {
         log.info("Generating dashboard layout for question='{}'", question);
         List<String> recommended = toStringList(
@@ -43,7 +47,8 @@ public class LayoutAgentService {
         DashboardLayout layout;
         try {
             String layoutPrompt = "Return only dashboard JSON with title and widgets. Use dataSource tableData, exact column names (plain strings), and widget types "
-                    + CHARTS + " or TABLE/KPI_CARD. Do not include a filters array on widgets because filtering is already applied in SQL. Dataset metadata: "
+                    + CHARTS + " or TABLE/KPI_CARD. Do not include a filters array on widgets because filtering is already applied in SQL. "
+                    + "Do not sum ratio/rate columns (ctr, conversion_rate, roas, roi) in KPI_CARDs or mix them on the same bar axis as large currency totals. Dataset metadata: "
                     + mapper.writeValueAsString(summary)
                     + ". Question: " + question
                     + ". Recommendations: " + recommended;
@@ -115,7 +120,12 @@ public class LayoutAgentService {
             }
         }
 
-        log.debug("Layout metadata resolved: measures={}, dims={}, time={}", measures, dims, time);
+        List<String> additiveMeasures = measures.stream()
+                .filter(m -> !ColumnSemanticRules.isNonAdditive(m) && !isRatioOrRateField(m))
+                .toList();
+
+        log.debug("Layout metadata resolved: measures={}, additiveMeasures={}, dims={}, time={}",
+                measures, additiveMeasures, dims, time);
 
         List<WidgetDefinition> valid = new ArrayList<>();
         for (WidgetDefinition w : layout.getWidgets()) {
@@ -134,11 +144,14 @@ public class LayoutAgentService {
                 }
                 w.setValueField(matchedMeasure);
                 if (w.getAggregation() == null) {
-                    w.setAggregation("SUM");
+                    w.setAggregation(isRatioOrRateField(matchedMeasure) ? "AVG" : "SUM");
                 }
                 if (ColumnSemanticRules.isNonAdditive(w.getValueField()) && "SUM".equals(w.getAggregation())) {
                     log.debug("Dropping KPI_CARD with non-additive SUM on '{}'", w.getValueField());
                     continue;
+                }
+                if (isRatioOrRateField(w.getValueField()) && "SUM".equals(w.getAggregation())) {
+                    w.setAggregation("AVG");
                 }
             } else if ("TABLE".equals(type)) {
                 if (w.getColumns() == null || w.getColumns().isEmpty()) {
@@ -154,7 +167,8 @@ public class LayoutAgentService {
                     w.setColumns(filtered);
                 }
             } else if (CHARTS.contains(type)) {
-                if (!configureChart(w, question, measures, dims, time)) {
+                List<String> chartMeasures = additiveMeasures.isEmpty() ? measures : additiveMeasures;
+                if (!configureChart(w, question, chartMeasures, dims, time)) {
                     log.debug("Dropping invalid chart widget of type='{}'", type);
                     continue;
                 }
@@ -173,6 +187,7 @@ public class LayoutAgentService {
 
         boolean hasChart = valid.stream().anyMatch(w -> CHARTS.contains(w.getType()));
         if (!hasChart) {
+            List<String> chartMeasures = additiveMeasures.isEmpty() ? measures : additiveMeasures;
             for (String type : recommended) {
                 String upper = type.toUpperCase(Locale.ROOT);
                 if (!CHARTS.contains(upper)) {
@@ -182,7 +197,7 @@ public class LayoutAgentService {
                 w.setType(upper);
                 w.setTitle(upper.replace('_', ' '));
                 w.setDataSource("tableData");
-                if (configureChart(w, question, measures, dims, time)) {
+                if (configureChart(w, question, chartMeasures, dims, time)) {
                     valid.add(w);
                     log.info("Added fallback chart widget of type='{}'", upper);
                     break;
@@ -191,10 +206,7 @@ public class LayoutAgentService {
         }
 
         int kpiAdded = 0;
-        for (String m : measures) {
-            if (ColumnSemanticRules.isNonAdditive(m)) {
-                continue;
-            }
+        for (String m : additiveMeasures) {
             if (kpiAdded >= 3) {
                 break;
             }
@@ -234,6 +246,19 @@ public class LayoutAgentService {
 
         log.info("Completed layout generation for question='{}' with {} valid widget(s)", question, valid.size());
         return layout;
+    }
+
+    private boolean isRatioOrRateField(String fieldName) {
+        if (fieldName == null || fieldName.isBlank()) {
+            return false;
+        }
+        String lower = fieldName.toLowerCase(Locale.ROOT);
+        for (String token : RATIO_OR_RATE_TOKENS) {
+            if (lower.contains(token)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void normalizeWidgetAxes(ObjectNode w) {

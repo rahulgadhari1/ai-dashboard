@@ -49,4 +49,21 @@ public class DashboardController {
                 .build();
         return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(body);
     }
+
+    @ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class})
+    public ResponseEntity<DashboardResponse> handleValidationOrGenerationError(RuntimeException ex) {
+        DashboardResponse body = DashboardResponse.builder()
+                .prompt(null)
+                .sql(null)
+                .chartType("ERROR")
+                .intent(QueryIntent.UNKNOWN)
+                .recordCount(0)
+                .records(Collections.emptyList())
+                .insights(List.of(ex.getMessage()))
+                .kpis(Collections.emptyMap())
+                .widgets(Collections.emptyList())
+                .datasets(Collections.emptyMap())
+                .build();
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(body);
+    }
 }
