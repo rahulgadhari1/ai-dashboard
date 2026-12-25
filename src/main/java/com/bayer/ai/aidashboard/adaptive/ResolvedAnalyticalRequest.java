@@ -28,12 +28,12 @@ public record ResolvedAnalyticalRequest(
 
     /** Backwards-compatible constructor used by the earlier semantic resolver. */
     public ResolvedAnalyticalRequest(String connectionId, String schemaFingerprint,
-            String originalQuestion, List<Binding> dimensions, List<Binding> measures,
-            List<Calculation> calculations, List<String> unresolvedConcepts,
-            boolean needsClarification, String clarificationQuestion) {
+                                     String originalQuestion, List<Binding> dimensions, List<Binding> measures,
+                                     List<Calculation> calculations, List<String> unresolvedConcepts,
+                                     boolean needsClarification, String clarificationQuestion) {
         this(connectionId, schemaFingerprint, originalQuestion, dimensions, measures,
-             calculations, unresolvedConcepts, needsClarification, clarificationQuestion,
-             List.of(), List.of(), List.of(), List.of(), List.of());
+                calculations, unresolvedConcepts, needsClarification, clarificationQuestion,
+                List.of(), List.of(), List.of(), List.of(), List.of());
     }
 
     public record Binding(String businessTerm, String schema, String table, String column,

@@ -126,6 +126,11 @@ public class SchemaGraphService {
         }
 
         Map<String, List<JoinEdge>> adjacency = new LinkedHashMap<>();
+        Set<String> seenNames = new HashSet<>();
+        for (var table : snapshot.tables()) {
+            if (table.name() != null && !seenNames.add(norm(table.name())))
+                throw new IllegalArgumentException("Ambiguous unqualified table name across schemas: " + table.name());
+        }
         Map<String, Integer> outgoing = new HashMap<>();
         Map<String, Integer> incoming = new HashMap<>();
 
@@ -133,6 +138,15 @@ public class SchemaGraphService {
             for (var fk : snapshot.foreignKeys()) {
                 String src = norm(fk.sourceTable());
                 String tgt = norm(fk.targetTable());
+                if (fk.sourceColumn() == null || fk.targetColumn() == null ||
+                        !seenNames.contains(src) || !seenNames.contains(tgt)) continue;
+                boolean sourceValid = snapshot.tables().stream().filter(t -> src.equals(norm(t.name())))
+                        .anyMatch(t -> t.columns() != null && t.columns().stream()
+                                .anyMatch(c -> norm(c.name()).equals(norm(fk.sourceColumn()))));
+                boolean targetValid = snapshot.tables().stream().filter(t -> tgt.equals(norm(t.name())))
+                        .anyMatch(t -> t.columns() != null && t.columns().stream()
+                                .anyMatch(c -> norm(c.name()).equals(norm(fk.targetColumn()))));
+                if (!sourceValid || !targetValid) continue;
                 if (src.isBlank() || tgt.isBlank()) {
                     continue;
                 }

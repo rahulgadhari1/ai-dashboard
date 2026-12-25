@@ -230,22 +230,42 @@ public class GenericSemanticResolutionService {
                 }
             }
 
-            // Generic ratio synthesis when a question asks for ratios/rates/returns over >= 2 matched measures.
-            if (calculations.isEmpty() && measures.size() >= 2
-                    && questionTokens.stream().anyMatch(RATIO_TRIGGERS::contains)) {
-                ResolvedAnalyticalRequest.Binding num = measures.get(0);
-                ResolvedAnalyticalRequest.Binding den = measures.get(1);
-                calculations.add(new ResolvedAnalyticalRequest.Calculation(
-                        "derived_ratio",
-                        "DIVIDE",
-                        num.businessTerm(),
-                        den.businessTerm(),
-                        "NULL"
-                ));
-                log.debug("Synthesized generic DIVIDE calculation between '{}' and '{}'",
-                        num.businessTerm(), den.businessTerm());
+            // Approved formula dependencies are mandatory even when their names
+            // are not explicitly mentioned in the natural-language question.
+            for (var calculation : calculations) {
+                for (String dependency : List.of(calculation.numeratorTerm(), calculation.denominatorTerm())) {
+                    if (dependency == null || dependency.isBlank()) continue;
+                    boolean alreadyBound = measures.stream().anyMatch(m ->
+                            normalize(m.businessTerm()).equals(normalize(dependency)));
+                    if (alreadyBound) continue;
+                    List<SemanticDefinitionRepository.Definition> candidates = approved.stream()
+                            .filter(d -> "MEASURE".equalsIgnoreCase(d.kind()))
+                            .filter(d -> normalize(d.term()).equals(normalize(dependency)))
+                            .toList();
+                    if (candidates.size() != 1) {
+                        unresolved.add("Missing or ambiguous approved measure dependency: " + dependency);
+                        continue;
+                    }
+                    var definition = candidates.get(0);
+                    var table = snapshot.tables().stream()
+                            .filter(t -> Objects.equals(t.schema(), definition.schema())
+                                    && Objects.equals(t.name(), definition.table()))
+                            .findFirst();
+                    if (table.isEmpty() || table.get().columns() == null) {
+                        unresolved.add("Missing source table for dependency: " + dependency);
+                        continue;
+                    }
+                    var column = table.get().columns().stream()
+                            .filter(c -> Objects.equals(c.name(), definition.column())).findFirst();
+                    if (column.isEmpty()) {
+                        unresolved.add("Missing source column for dependency: " + dependency);
+                        continue;
+                    }
+                    addUniqueBinding(measures, new ResolvedAnalyticalRequest.Binding(
+                            definition.term(), definition.schema(), definition.table(), definition.column(),
+                            column.get().jdbcType(), "MEASURE", definition.aggregation()));
+                }
             }
-
             Set<String> measureTerms = new HashSet<>();
             for (var measure : measures) {
                 measureTerms.add(normalize(measure.businessTerm()));

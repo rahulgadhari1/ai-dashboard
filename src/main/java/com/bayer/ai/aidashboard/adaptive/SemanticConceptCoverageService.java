@@ -172,9 +172,9 @@ public class SemanticConceptCoverageService {
                     boolean covered = matchesApproved(entry.getValue(), conceptText)
                             || ("dimensions".equals(key) && hasTimeRequirement && isTemporalConcept(conceptText))
                             || ("measures".equals(key) && matchesApproved(boundCalculations, conceptText))
-                            || ("calculations".equals(key) && matchesApproved(boundMeasures, conceptText))
+
                             || ("measures".equals(key) && isRegistryOrSchemaDerivableMeasure(resolved, boundMeasures, conceptText))
-                            || ("calculations".equals(key) && isDerivableCalculation(resolved, boundMeasures, conceptText));
+                            ;
                     if (!covered) {
                         missing.add(key + ": " + conceptText);
                     }

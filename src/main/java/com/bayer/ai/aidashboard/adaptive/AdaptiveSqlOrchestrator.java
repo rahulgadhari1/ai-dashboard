@@ -76,6 +76,8 @@ public class AdaptiveSqlOrchestrator {
                     + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
     );
 
+    private static final int MAX_DIAGNOSTIC_CHARS = 1800;
+
     @Value("${dashboard.adaptive.max-attempts:2}")
     private int maxAttempts = 2;
 
@@ -278,7 +280,7 @@ public class AdaptiveSqlOrchestrator {
                         elapsedMs(startNs), attempt, candidateHash);
 
                 recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedSql, "PLANNED", null, null);
-                approveSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedSql);
+                // Approval requires independent semantic verification.
                 return validatedSql;
 
             } catch (RuntimeException primaryEx) {
@@ -295,7 +297,7 @@ public class AdaptiveSqlOrchestrator {
                                     elapsedMs(startNs), attempt);
 
                             recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedWrapped, "PLANNED", null, null);
-                            approveSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedWrapped);
+                            // Approval requires independent semantic verification.
                             return validatedWrapped;
                         } catch (RuntimeException wrapEx) {
                             log.warn("Deterministic DENSE_RANK CTE wrap failed validation/planning: {}", wrapEx.getMessage());
@@ -312,7 +314,9 @@ public class AdaptiveSqlOrchestrator {
                 }
                 lastFailureStageOrType = categorySignature;
                 lastFailure = currentFailure;
-                diagnostic = buildRepairDiagnostic(snapshot, schemaLessons, currentFailure);
+                diagnostic = buildRepairDiagnostic(snapshot, schemaLessons, currentFailure)
+                        + "\nPREVIOUS_INVALID_SQL (rewrite, do not repeat):\n"
+                        + normalizedSql.substring(0, Math.min(normalizedSql.length(), 5000));
 
                 log.warn("SQL validation failed. attempt={}, sha256={}, type={}, reason={} | sql={}",
                         attempt, candidateHash, primaryEx.getClass().getSimpleName(), primaryEx.getMessage(), normalizedSql);
@@ -471,6 +475,7 @@ public class AdaptiveSqlOrchestrator {
         }
         if (lower.contains("scalar subquery in comparison/between")) return "scalar_subquery_predicate";
         if (lower.contains("unverified join predicate")) return "invalid_join_predicate";
+
         Matcher subqMatcher = CORRELATED_SUBQ_PATTERN.matcher(message);
         if (subqMatcher.find()) {
             return "correlated_subquery:" + subqMatcher.group(1).toLowerCase(Locale.ROOT);
@@ -481,17 +486,19 @@ public class AdaptiveSqlOrchestrator {
         }
         Matcher cteRefMatcher = OUT_OF_SCOPE_CTE_REF_PATTERN.matcher(message);
         if (cteRefMatcher.find()) {
-            return "out_of_scope_cte_ref:" + cteRefMatcher.group(2).toLowerCase(Locale.ROOT) + "." + cteRefMatcher.group(1).toLowerCase(Locale.ROOT);
+            return "out_of_scope_cte_ref:"
+                    + cteRefMatcher.group(2).toLowerCase(Locale.ROOT)
+                    + "." + cteRefMatcher.group(1).toLowerCase(Locale.ROOT);
         }
         Matcher aliasMatcher = UNDECLARED_ALIAS_PATTERN.matcher(message);
         if (aliasMatcher.find()) {
-            String alias = aliasMatcher.group(1) != null ? aliasMatcher.group(1) : aliasMatcher.group(2);
-            return "undeclared_alias:" + alias.toLowerCase(Locale.ROOT);
+            String alias = firstNonNullGroup(aliasMatcher, 1, 2);
+            if (alias != null) return "undeclared_alias:" + alias.toLowerCase(Locale.ROOT);
         }
         Matcher colMatcher = MISSING_COL_PATTERN.matcher(message);
         if (colMatcher.find()) {
-            String ref = colMatcher.group(1) != null ? colMatcher.group(1) : colMatcher.group(2);
-            return "missing_col:" + ref.toLowerCase(Locale.ROOT);
+            String ref = firstNonNullGroup(colMatcher, 1, 2);
+            if (ref != null) return "missing_col:" + ref.toLowerCase(Locale.ROOT);
         }
         if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
             return "missing_or_out_of_scope_column";
@@ -529,15 +536,19 @@ public class AdaptiveSqlOrchestrator {
 
         Matcher aliasMatcher = UNDECLARED_ALIAS_PATTERN.matcher(safeFailure);
         if (aliasMatcher.find()) {
-            String badAlias = aliasMatcher.group(1) != null ? aliasMatcher.group(1) : aliasMatcher.group(2);
-            sb.append("FORBIDDEN_ALIAS: ").append(badAlias)
-                    .append(" is not declared in FROM/JOIN. Use the exact alias declared in the FROM/JOIN clause. ");
+            String badAlias = firstNonNullGroup(aliasMatcher, 1, 2);
+            if (badAlias != null) {
+                sb.append("FORBIDDEN_ALIAS: ").append(badAlias)
+                        .append(" is not declared in FROM/JOIN. Use the exact alias declared in the FROM/JOIN clause. ");
+            }
         }
 
         Matcher badColMatcher = MISSING_COL_PATTERN.matcher(safeFailure);
         if (badColMatcher.find()) {
-            String badRef = badColMatcher.group(1) != null ? badColMatcher.group(1) : badColMatcher.group(2);
-            sb.append("FORBIDDEN_REF: ").append(badRef).append(" does not exist. ");
+            String badRef = firstNonNullGroup(badColMatcher, 1, 2);
+            if (badRef != null) {
+                sb.append("FORBIDDEN_REF: ").append(badRef).append(" does not exist. ");
+            }
         }
 
         Matcher hintMatcher = PG_HINT_PATTERN.matcher(safeFailure);
@@ -564,7 +575,7 @@ public class AdaptiveSqlOrchestrator {
             sb.append("MANDATORY FIX: Include every requested grouping concept (or its *_id / *_name column) in CTE GROUP BY and final SELECT. ");
         }
         if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
-            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. If a fact table lacks a requested dimension, aggregate that fact at its actual grain and bridge via ALLOWED_JOINS. ");
+            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. If a fact source lacks a requested dimension, aggregate that source at its own valid grain and bridge via ALLOWED_JOINS. ");
             if (snapshot != null && snapshot.tables() != null) {
                 String compactCols = snapshot.tables().stream()
                         .filter(t -> targetTable == null || (t.name() != null && t.name().equalsIgnoreCase(targetTable)))
@@ -585,7 +596,17 @@ public class AdaptiveSqlOrchestrator {
             if (!sb.isEmpty()) sb.append(" | ");
             sb.append("Latest error: ").append(safeFailure);
         }
-        return sb.toString();
+        String result = sb.toString();
+        return result.length() <= MAX_DIAGNOSTIC_CHARS
+                ? result
+                : result.substring(0, MAX_DIAGNOSTIC_CHARS) + "...";
+    }
+
+    private String firstNonNullGroup(Matcher matcher, int first, int second) {
+        String g1 = matcher.group(first);
+        if (g1 != null && !g1.isBlank()) return g1;
+        String g2 = matcher.group(second);
+        return (g2 != null && !g2.isBlank()) ? g2 : null;
     }
 
     private String canonicalSqlKey(String sql) {

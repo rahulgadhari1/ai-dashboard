@@ -21,7 +21,7 @@ public class SemanticPlanPromptService {
                 + "\nRANKINGS: " + request.rankings()
                 + "\nAGGREGATION GRAIN: " + request.aggregationGrain()
                 + "\nSORTING: " + request.sorting()
-                + "\nUse the authorized semantic bindings and schema/foreign-key relationships to build the query. "
+                + "\nUse only verified calculation dependencies and foreign-key paths; never invent metric formulas or attribution. Use the authorized semantic bindings and schema/foreign-key relationships to build the query. "
                 + "If TIME specifies a granularity (such as DAY, WEEK, MONTH, QUARTER, or YEAR) and no explicit dimension binding is listed, "
                 + "derive the period bucket from a date/timestamp column in SCHEMA reachable via FOREIGN KEYS. "
                 + "When TIME is empty, do not bucket by date/time or include time columns in SELECT or GROUP BY. "

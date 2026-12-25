@@ -25,10 +25,6 @@ import java.util.regex.Pattern;
 
 /**
  * Generic structural and schema-grounded AST guard.
- * Validates temporal contracts, per-CTE alias isolation, CTE output projections,
- * scalar subqueries in predicates and correlations, declared FROM/JOIN aliases,
- * qualified/unqualified column references against SchemaSnapshot, join-key compatibility,
- * and date-interval safety.
  */
 @Service
 @Slf4j
@@ -164,8 +160,6 @@ public class AnalyticalSqlAstValidator {
 
         SchemaSnapshot effectiveSnapshot = snapshot != null ? snapshot : resolveSnapshotSafely(plan.connectionId());
 
-        log.debug("Validating SQL AST for connection={}, sql={}", plan.connectionId(), sql);
-
         try {
             var statement = CCJSqlParserUtil.parse(sql);
             if (!(statement instanceof Select select)) {
@@ -199,23 +193,18 @@ public class AnalyticalSqlAstValidator {
             if (!requiresTimeBucketing && bucketInGroupOrSelect) {
                 errors.add("Unrequested time bucketing (DATE_TRUNC/EXTRACT) when no time breakdown was requested");
             }
-
             if (DATE_MINUS_INTERVAL_CMP_PATTERN.matcher(fullSqlLower).find()) {
                 errors.add("Invalid date-interval comparison (date minus date is integer days, not INTERVAL)");
             }
-
             if (SCALAR_SUBQUERY_IN_PREDICATE.matcher(fullSqlLower).find()) {
                 errors.add("Scalar subquery in comparison/BETWEEN predicate is not allowed");
             }
-
             if (SELF_RATIO_PATTERN.matcher(fullSqlLower).find()) {
                 errors.add("Degenerate ratio detected (numerator equals denominator)");
             }
-
             if (effectiveSnapshot != null) {
                 validateSchemaBindingsAndJoins(effectiveSnapshot, fullSqlLower, errors);
             }
-
             for (String term : plan.aggregationGrain()) {
                 String column = dimensionColumn(plan, term);
                 if (column != null && (containsIdentifier(groupSql, column) || containsIdentifier(fullSqlLower, column))) {
@@ -232,7 +221,6 @@ public class AnalyticalSqlAstValidator {
                 }
                 errors.add("Missing grouping concept: " + term);
             }
-
             for (var f : plan.filters()) {
                 String column = dimensionColumn(plan, f.dimensionTerm());
                 boolean presentInFilterClause = column != null
@@ -243,7 +231,6 @@ public class AnalyticalSqlAstValidator {
                     errors.add("Missing filter dimension: " + f.dimensionTerm());
                 }
             }
-
             for (var t : plan.timeRequirements()) {
                 String column = dimensionColumn(plan, t.dimensionTerm());
                 boolean requiresBucket = requiresTimeBucketing
@@ -251,7 +238,6 @@ public class AnalyticalSqlAstValidator {
                         && !"NONE".equalsIgnoreCase(t.granularity());
                 boolean hasGranularityBucket = requiresBucket && hasTimeBucket;
                 boolean syntheticTemporalTerm = isTemporalTerm(t.dimensionTerm());
-
                 if (column != null) {
                     if (!containsIdentifier(fullSqlLower, column) && !hasGranularityBucket && !hasTemporalSignal) {
                         errors.add("Missing time dimension: " + t.dimensionTerm());
@@ -269,41 +255,26 @@ public class AnalyticalSqlAstValidator {
                         errors.add("Missing time bucketing for: " + t.dimensionTerm());
                     }
                 }
-
-                if (t.startInclusive() != null || t.endExclusive() != null) {
-                    if (whereSql.isBlank() && !fullSqlLower.contains(" where ")) {
-                        errors.add("Missing time filter predicate for: " + t.dimensionTerm());
-                    }
+                if ((t.startInclusive() != null || t.endExclusive() != null)
+                        && whereSql.isBlank() && !fullSqlLower.contains(" where ")) {
+                    errors.add("Missing time filter predicate for: " + t.dimensionTerm());
                 }
             }
-
             for (var ranking : plan.rankings()) {
                 boolean hasWindowOrOrder = hasWindowRank || !orderSql.isBlank() || hasSetOperation;
-                if (!hasWindowOrOrder) {
-                    errors.add("Missing ranking: " + ranking.measureTerm());
-                }
-                if (!ranking.partitionTerms().isEmpty()
-                        && fullSqlLower.contains("over (")
-                        && !fullSqlLower.contains("partition by")) {
+                if (!hasWindowOrOrder) errors.add("Missing ranking: " + ranking.measureTerm());
+                if (!ranking.partitionTerms().isEmpty() && fullSqlLower.contains("over (") && !fullSqlLower.contains("partition by")) {
                     errors.add("Missing ranking partition: " + ranking.measureTerm());
                 }
                 if (ranking.topN() != null) {
                     boolean hasLimitOrRankFilter = RANK_FILTER_PATTERN.matcher(fullSqlLower).matches()
-                            || primary.getLimit() != null
-                            || primary.getFetch() != null
-                            || hasSetOperation;
-                    if (!hasLimitOrRankFilter) {
-                        errors.add("Missing top-N limit for ranking: " + ranking.measureTerm());
-                    }
+                            || primary.getLimit() != null || primary.getFetch() != null || hasSetOperation;
+                    if (!hasLimitOrRankFilter) errors.add("Missing top-N limit for ranking: " + ranking.measureTerm());
                 }
             }
-
             for (var sort : plan.sorting()) {
-                if (orderSql.isBlank() && !hasSetOperation) {
-                    errors.add("Missing ORDER BY: " + sort.conceptTerm());
-                }
+                if (orderSql.isBlank() && !hasSetOperation) errors.add("Missing ORDER BY: " + sort.conceptTerm());
             }
-
             int joinCount = countMatches(JOIN_PATTERN, fullSqlLower);
             boolean hasAggregate = AGGREGATE_PATTERN.matcher(fullSqlLower).find();
             boolean hasPreAggregation = fullSqlLower.contains("with ")
@@ -312,31 +283,25 @@ public class AnalyticalSqlAstValidator {
             if (joinCount >= 2 && hasAggregate && !hasPreAggregation) {
                 errors.add("Rewrite using WITH CTEs or subqueries to aggregate each source at its compatible grain before joining multiple tables");
             }
-
             if (!errors.isEmpty()) {
                 String joined = String.join("; ", errors);
                 log.warn("Analytical AST validation failed for connection={}: {} | sql={}", plan.connectionId(), joined, sql);
                 throw new IllegalArgumentException(joined);
             }
         } catch (net.sf.jsqlparser.JSQLParserException e) {
-            log.warn("SQL AST parsing failed for connection={}: {} | sql={}", plan.connectionId(), e.getMessage(), sql);
             throw new IllegalArgumentException("SQL AST parsing failed: " + e.getMessage(), e);
         }
     }
 
     private void validateSchemaBindingsAndJoins(SchemaSnapshot snapshot, String sqlLower, List<String> errors) {
-        if (snapshot.tables() == null || snapshot.tables().isEmpty()) {
-            return;
-        }
+        if (snapshot.tables() == null || snapshot.tables().isEmpty()) return;
 
         Map<String, Set<String>> tableColumns = new HashMap<>();
         for (var t : snapshot.tables()) {
             if (t.name() == null) continue;
             Set<String> cols = new HashSet<>();
             if (t.columns() != null) {
-                for (var c : t.columns()) {
-                    if (c.name() != null) cols.add(c.name().toLowerCase(Locale.ROOT));
-                }
+                for (var c : t.columns()) if (c.name() != null) cols.add(c.name().toLowerCase(Locale.ROOT));
             }
             tableColumns.put(t.name().toLowerCase(Locale.ROOT), cols);
         }
@@ -349,9 +314,7 @@ public class AnalyticalSqlAstValidator {
             String cteName = cteMatcher.group(1).toLowerCase(Locale.ROOT);
             int openParen = sqlLower.indexOf('(', cteMatcher.end() - 1);
             int closeParen = openParen >= 0 ? findMatchingCloseParen(sqlLower, openParen) : -1;
-            String cteBody = (openParen >= 0 && closeParen > openParen)
-                    ? sqlLower.substring(openParen + 1, closeParen)
-                    : "";
+            String cteBody = (openParen >= 0 && closeParen > openParen) ? sqlLower.substring(openParen + 1, closeParen) : "";
 
             Set<String> projectedCols = new LinkedHashSet<>();
             if (cteMatcher.group(2) != null && !cteMatcher.group(2).isBlank()) {
@@ -363,9 +326,7 @@ public class AnalyticalSqlAstValidator {
                 extractCteProjectedColumns(cteBody, projectedCols, cteStarOutputs, cteName);
             }
             cteOutputColumns.put(cteName, projectedCols);
-            if (openParen >= 0 && closeParen > openParen) {
-                cteSpans.add(new CteSpan(cteName, openParen + 1, closeParen));
-            }
+            if (openParen >= 0 && closeParen > openParen) cteSpans.add(new CteSpan(cteName, openParen + 1, closeParen));
         }
 
         Set<String> visibleCtesSoFar = new HashSet<>();
@@ -414,22 +375,17 @@ public class AnalyticalSqlAstValidator {
                 declaredAliases.add(tableOrCte);
             }
         }
-
         Matcher derivedAliasMatcher = DERIVED_TABLE_ALIAS_PATTERN.matcher(sqlLower);
         while (derivedAliasMatcher.find()) {
             String alias = derivedAliasMatcher.group(1).toLowerCase(Locale.ROOT);
-            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(alias)) {
-                declaredAliases.add(alias);
-            }
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(alias)) declaredAliases.add(alias);
         }
 
         Matcher refMatcher = QUALIFIED_REF_PATTERN.matcher(sqlLower);
         while (refMatcher.find()) {
             String qualifier = refMatcher.group(1).toLowerCase(Locale.ROOT);
             String col = refMatcher.group(2).toLowerCase(Locale.ROOT);
-            if (SQL_KEYWORDS_OR_SCHEMAS.contains(qualifier)) {
-                continue;
-            }
+            if (SQL_KEYWORDS_OR_SCHEMAS.contains(qualifier)) continue;
             if (!declaredAliases.contains(qualifier) && !cteOutputColumns.containsKey(qualifier) && !tableColumns.containsKey(qualifier)) {
                 errors.add("Undeclared table alias '" + qualifier + "' in " + qualifier + "." + col);
                 continue;
@@ -460,25 +416,20 @@ public class AnalyticalSqlAstValidator {
                 allowedPairs.add(sT + "." + sC + "=" + tT + "." + tC);
                 allowedPairs.add(tT + "." + tC + "=" + sT + "." + sC);
             }
-
             Matcher joinOnMatcher = JOIN_ON_PAIR_PATTERN.matcher(sqlLower);
             while (joinOnMatcher.find()) {
                 String lAlias = joinOnMatcher.group(1).toLowerCase(Locale.ROOT);
                 String lCol = joinOnMatcher.group(2).toLowerCase(Locale.ROOT);
                 String rAlias = joinOnMatcher.group(3).toLowerCase(Locale.ROOT);
                 String rCol = joinOnMatcher.group(4).toLowerCase(Locale.ROOT);
-
                 String lSrc = aliasToSource.get(lAlias);
                 String rSrc = aliasToSource.get(rAlias);
-                if (lSrc == null || rSrc == null || !tableColumns.containsKey(lSrc) || !tableColumns.containsKey(rSrc)) {
-                    continue;
-                }
-                if (lSrc.equals(rSrc)) {
+                if (lSrc == null || rSrc == null || !tableColumns.containsKey(lSrc) || !tableColumns.containsKey(rSrc) || lSrc.equals(rSrc)) {
                     continue;
                 }
                 String fwd = lSrc + "." + lCol + "=" + rSrc + "." + rCol;
                 String rev = rSrc + "." + rCol + "=" + lSrc + "." + lCol;
-                boolean sameKeyName = lCol.equals(rCol) && lCol.endsWith("_id");
+                boolean sameKeyName = false; // identical names do not prove a relationship
                 if (!allowedPairs.contains(fwd) && !allowedPairs.contains(rev) && !sameKeyName) {
                     errors.add("Unverified join predicate: " + lAlias + "." + lCol + " = " + rAlias + "." + rCol);
                 }
@@ -486,12 +437,7 @@ public class AnalyticalSqlAstValidator {
         }
     }
 
-    private void extractCteProjectedColumns(
-            String cteBody,
-            Set<String> projectedCols,
-            Set<String> cteStarOutputs,
-            String cteName
-    ) {
+    private void extractCteProjectedColumns(String cteBody, Set<String> projectedCols, Set<String> cteStarOutputs, String cteName) {
         Matcher selectFrom = Pattern.compile("(?is)^\\s*select\\b(.+?)\\bfrom\\b").matcher(cteBody);
         if (!selectFrom.find()) return;
         String list = selectFrom.group(1);
@@ -514,24 +460,15 @@ public class AnalyticalSqlAstValidator {
             }
         }
         if (!current.isEmpty()) items.add(current.toString());
-
         for (String raw : items) {
             String item = raw.trim();
             if (item.isEmpty()) continue;
             Matcher asAlias = Pattern.compile("(?is)^.+\\bas\\s+([a-z_][a-z0-9_]*)\\s*$").matcher(item);
-            if (asAlias.matches()) {
-                projectedCols.add(asAlias.group(1).toLowerCase(Locale.ROOT));
-                continue;
-            }
+            if (asAlias.matches()) { projectedCols.add(asAlias.group(1).toLowerCase(Locale.ROOT)); continue; }
             Matcher qualCol = Pattern.compile("(?is)^(?:[a-z_][a-z0-9_]*\\.)?([a-z_][a-z0-9_]*)\\s*$").matcher(item);
-            if (qualCol.matches()) {
-                projectedCols.add(qualCol.group(1).toLowerCase(Locale.ROOT));
-                continue;
-            }
+            if (qualCol.matches()) { projectedCols.add(qualCol.group(1).toLowerCase(Locale.ROOT)); continue; }
             Matcher implicitAlias = TOP_LEVEL_SELECT_ALIAS_PATTERN.matcher("x " + item);
-            if (implicitAlias.find()) {
-                projectedCols.add(implicitAlias.group(1).toLowerCase(Locale.ROOT));
-            }
+            if (implicitAlias.find()) projectedCols.add(implicitAlias.group(1).toLowerCase(Locale.ROOT));
         }
     }
 
@@ -541,17 +478,12 @@ public class AnalyticalSqlAstValidator {
         while (m.find()) {
             String src = m.group(2).toLowerCase(Locale.ROOT);
             String alias = m.group(3) == null ? src : m.group(3).toLowerCase(Locale.ROOT);
-            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(src)) {
-                aliases.add(src);
-                aliases.add(alias);
-            }
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(src)) { aliases.add(src); aliases.add(alias); }
         }
         Matcher dm = DERIVED_TABLE_ALIAS_PATTERN.matcher(sqlSlice);
         while (dm.find()) {
             String alias = dm.group(1).toLowerCase(Locale.ROOT);
-            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(alias)) {
-                aliases.add(alias);
-            }
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(alias)) aliases.add(alias);
         }
         return aliases;
     }
@@ -561,10 +493,7 @@ public class AnalyticalSqlAstValidator {
         for (int i = openIndex; i < text.length(); i++) {
             char ch = text.charAt(i);
             if (ch == '(') depth++;
-            else if (ch == ')') {
-                depth--;
-                if (depth == 0) return i;
-            }
+            else if (ch == ')') { depth--; if (depth == 0) return i; }
         }
         return -1;
     }
@@ -572,17 +501,14 @@ public class AnalyticalSqlAstValidator {
     private record CteSpan(String name, int start, int end) {}
 
     private void validateUnqualifiedColumnsInSimpleBlocks(
-            Map<String, Set<String>> tableColumns,
-            Map<String, Set<String>> cteOutputColumns,
-            String sqlLower,
-            List<String> errors
+            Map<String, Set<String>> tableColumns, Map<String, Set<String>> cteOutputColumns,
+            String sqlLower, List<String> errors
     ) {
         Matcher blockMatcher = SIMPLE_SELECT_BLOCK_PATTERN.matcher(sqlLower);
         while (blockMatcher.find()) {
             String selectPart = blockMatcher.group(1);
             if (selectPart.contains("*")) continue;
             String fromPart = blockMatcher.group(2);
-
             Set<String> allowedInBlock = new HashSet<>();
             Set<String> aliasesInBlock = new HashSet<>();
             Matcher srcMatcher = FROM_OR_JOIN_ALIAS_PATTERN.matcher("from " + fromPart);
@@ -592,24 +518,17 @@ public class AnalyticalSqlAstValidator {
                 String alias = srcMatcher.group(3) == null ? src : srcMatcher.group(3).toLowerCase(Locale.ROOT);
                 if (SQL_KEYWORDS_OR_SCHEMAS.contains(src)) continue;
                 aliasesInBlock.add(alias);
-                if (tableColumns.containsKey(src)) {
-                    allowedInBlock.addAll(tableColumns.get(src));
-                } else if (cteOutputColumns.containsKey(src) && !cteOutputColumns.get(src).isEmpty()) {
-                    allowedInBlock.addAll(cteOutputColumns.get(src));
-                } else {
-                    allKnown = false;
-                }
+                if (tableColumns.containsKey(src)) allowedInBlock.addAll(tableColumns.get(src));
+                else if (cteOutputColumns.containsKey(src) && !cteOutputColumns.get(src).isEmpty()) allowedInBlock.addAll(cteOutputColumns.get(src));
+                else allKnown = false;
             }
             if (!allKnown || allowedInBlock.isEmpty()) continue;
-
             String stripped = selectPart.replaceAll("(?i)\\bas\\s+[a-z_][a-z0-9_]*", " ")
                     .replaceAll("(?i)\\b[a-z_][a-z0-9_]*\\.[a-z_][a-z0-9_]*", " ");
             Matcher wordMatcher = Pattern.compile("\\b([a-z_][a-z0-9_]*)\\b(?!\\s*\\()").matcher(stripped);
             while (wordMatcher.find()) {
                 String tok = wordMatcher.group(1).toLowerCase(Locale.ROOT);
-                if (NON_COLUMN_WORDS.contains(tok) || aliasesInBlock.contains(tok) || cteOutputColumns.containsKey(tok)) {
-                    continue;
-                }
+                if (NON_COLUMN_WORDS.contains(tok) || aliasesInBlock.contains(tok) || cteOutputColumns.containsKey(tok)) continue;
                 if (!allowedInBlock.contains(tok) && tok.contains("_")) {
                     errors.add("Unknown unqualified column '" + tok + "' in block referencing " + aliasesInBlock);
                 }
@@ -618,19 +537,12 @@ public class AnalyticalSqlAstValidator {
     }
 
     private String stripCommentsAndLiterals(String sql) {
-        return sql.replaceAll("--[^\\n]*|/\\*[\\s\\S]*?\\*/", " ")
-                .replaceAll("'[^']*'", "''");
+        return sql.replaceAll("--[^\\n]*|/\\*[\\s\\S]*?\\*/", " ").replaceAll("'[^']*'", "''");
     }
 
     private SchemaSnapshot resolveSnapshotSafely(String connectionId) {
-        if (schemaKnowledgeService == null || connectionId == null) {
-            return null;
-        }
-        try {
-            return schemaKnowledgeService.current(connectionId);
-        } catch (RuntimeException ex) {
-            return null;
-        }
+        if (schemaKnowledgeService == null || connectionId == null) return null;
+        try { return schemaKnowledgeService.current(connectionId); } catch (RuntimeException ex) { return null; }
     }
 
     private int countMatches(Pattern pattern, String text) {
@@ -644,9 +556,7 @@ public class AnalyticalSqlAstValidator {
     private PlainSelect extractPrimaryPlainSelect(Select select) {
         if (select instanceof PlainSelect ps) return ps;
         if (select instanceof SetOperationList setOp && setOp.getSelects() != null) {
-            for (var body : setOp.getSelects()) {
-                if (body instanceof PlainSelect ps) return ps;
-            }
+            for (var body : setOp.getSelects()) if (body instanceof PlainSelect ps) return ps;
         }
         return null;
     }
@@ -665,9 +575,7 @@ public class AnalyticalSqlAstValidator {
 
     private String dimensionColumn(ResolvedAnalyticalRequest plan, String term) {
         String target = norm(term);
-        for (var mapping : plan.dimensions()) {
-            if (norm(mapping.businessTerm()).equals(target)) return mapping.column();
-        }
+        for (var mapping : plan.dimensions()) if (norm(mapping.businessTerm()).equals(target)) return mapping.column();
         return null;
     }
 
@@ -680,8 +588,7 @@ public class AnalyticalSqlAstValidator {
 
     private boolean containsIdentifier(String sql, String identifier) {
         if (sql == null || sql.isBlank() || identifier == null || identifier.isBlank()) return false;
-        return Pattern.compile("(?s).*\\b" + Pattern.quote(identifier.toLowerCase(Locale.ROOT)) + "\\b.*")
-                .matcher(sql).matches();
+        return Pattern.compile("(?s).*\\b" + Pattern.quote(identifier.toLowerCase(Locale.ROOT)) + "\\b.*").matcher(sql).matches();
     }
 
     private String norm(String s) {

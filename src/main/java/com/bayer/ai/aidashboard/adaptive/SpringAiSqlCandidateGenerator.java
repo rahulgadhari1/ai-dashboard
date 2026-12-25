@@ -76,6 +76,22 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         AnalyticalTemporalContract temporalContract = temporalContractAdapter.resolve(resolved);
         SchemaGraphService.SchemaGraph graph = schemaGraphService.build(schema);
         Set<String> relevantTables = collectRelevantTables(schema, resolved, graph);
+        Set<String> boundSources = new LinkedHashSet<>();
+        for (var b : resolved.dimensions()) if (b.table() != null) boundSources.add(b.table().toLowerCase(Locale.ROOT));
+        for (var b : resolved.measures()) if (b.table() != null) boundSources.add(b.table().toLowerCase(Locale.ROOT));
+        for (String from : boundSources) for (String to : boundSources) {
+            if (!from.equals(to)) for (var edge : graph.shortestPath(from, to)) {
+                relevantTables.add(edge.fromTable().toLowerCase(Locale.ROOT));
+                relevantTables.add(edge.toTable().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (boundSources.size() > 1) {
+            String anchor = boundSources.iterator().next();
+            for (String target : boundSources) {
+                if (!anchor.equals(target) && graph.shortestPath(anchor, target).isEmpty())
+                    throw new IllegalArgumentException("No verified foreign-key path: " + anchor + " -> " + target);
+            }
+        }
 
         List<SchemaSnapshot.TableInfo> tablesToInclude = relevantTables.isEmpty()
                 ? schema.tables()
@@ -118,8 +134,16 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 .toList();
 
         String joinsSection = allowedJoins.isEmpty()
-                ? "NONE (use matching *_id only if no FK exists)"
+                ? "NONE (no cross-table joins are authorized without verified relationships)"
                 : String.join("\n", allowedJoins);
+
+        String absenceSummary = buildAbsenceSummary(allowlistByTable, resolved);
+        for (var binding : java.util.stream.Stream.concat(resolved.dimensions().stream(), resolved.measures().stream()).toList()) {
+            if (binding.table() == null || binding.column() == null) continue;
+            String key = normalizeTableKey(binding.schema(), binding.table());
+            if (!allowlistByTable.containsKey(key) || !allowlistByTable.get(key).contains(binding.column().toLowerCase(Locale.ROOT)))
+                throw new IllegalArgumentException("Verified binding absent from SQL context: " + key + "." + binding.column());
+        }
 
         List<String> boundedExamples = ((diagnostic != null && !diagnostic.isBlank()) || examples == null)
                 ? List.of()
@@ -141,9 +165,10 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 - Use ONLY tables in ALLOWED_TABLES and columns in ALLOWED_COLUMNS.
                 - Every qualified (alias.col) and unqualified column MUST exist on that exact underlying table or CTE.
                 - Every CTE must explicitly project every join key and output column referenced by outer queries.
-                - Every alias referenced in SELECT/WHERE/GROUP BY/ORDER BY/ON MUST be explicitly declared in that SAME query block (never reference an outer alias inside a CTE or write correlated scalar subqueries).
-                - Every JOIN MUST use ALLOWED_JOINS (or matching *_id keys only when ALLOWED_JOINS is NONE); never join unrelated IDs.
-                - If a fact table lacks a requested dimension column, aggregate that fact at its actual grain and bridge via ALLOWED_JOINS; never copy or invent columns.
+                - Every alias referenced in SELECT/WHERE/GROUP BY/ORDER BY/ON MUST be explicitly declared in that SAME query block.
+                - NEVER write scalar subqueries inside SELECT, WHERE, or BETWEEN predicates; express date windows and lookups via explicit CTEs and JOIN ... ON clauses.
+                - Every cross-table JOIN MUST follow a verified ALLOWED_JOINS relationship. Matching column names alone are NOT evidence of a relationship. If no valid path exists, return UNRESOLVED.
+                - Respect COLUMN_ABSENCE_NOTES: if a table lacks a requested column, aggregate that source at its own valid grain and bridge via a shared key in ALLOWED_JOINS.
                 - Aggregate independent facts in separate CTEs at their compatible grain before joining.
                 - Never compute a ratio with identical numerator and denominator (e.g. x / NULLIF(x, 0)).
                 - Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC_PLAN.
@@ -154,7 +179,7 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 Every non-aggregated column in a SELECT with GROUP BY must appear in GROUP BY (or use an aggregate/window function).
                 Do NOT use window RANGE BETWEEN INTERVAL frames.
                 For ranked or top-N queries, compute aggregates in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE, and filter/order in the outer query.
-                Only return UNRESOLVED if a required concept cannot be represented with ALLOWED_COLUMNS and ALLOWED_JOINS.
+                Return UNRESOLVED when a required concept, calculation dependency, aggregation grain, or join path cannot be represented with ALLOWED_COLUMNS and ALLOWED_JOINS. Never guess a metric formula or attribution relationship.
                 Return SQL only. No markdown code fences. No trailing semicolon.
                 """;
 
@@ -162,6 +187,7 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 + "\nALLOWED_TABLES: " + String.join(", ", allowlistByTable.keySet())
                 + "\nALLOWED_COLUMNS:\n" + allowlistBlock
                 + "\nALLOWED_JOINS:\n" + joinsSection
+                + (absenceSummary.isBlank() ? "" : "\nCOLUMN_ABSENCE_NOTES:\n" + absenceSummary)
                 + "\nSEMANTIC_PLAN:\n" + semanticPrompt
                 + formatMetricGuidance(resolved, question)
                 + (boundedExamples.isEmpty() ? "" : "\nAPPROVED_EXAMPLE:\n" + boundedExamples)
@@ -196,6 +222,27 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
 
         log.info("SQL candidate ready for connection={}, length={}", resolved.connectionId(), cleaned.length());
         return cleaned;
+    }
+
+    private String buildAbsenceSummary(Map<String, Set<String>> allowlistByTable, ResolvedAnalyticalRequest resolved) {
+        Set<String> requestedCols = new LinkedHashSet<>();
+        for (var b : resolved.dimensions()) {
+            if (b.column() != null && !b.column().isBlank()) requestedCols.add(b.column().toLowerCase(Locale.ROOT));
+        }
+        for (var b : resolved.measures()) {
+            if (b.column() != null && !b.column().isBlank()) requestedCols.add(b.column().toLowerCase(Locale.ROOT));
+        }
+        if (requestedCols.isEmpty()) return "";
+
+        List<String> lines = new java.util.ArrayList<>();
+        for (var entry : allowlistByTable.entrySet()) {
+            Set<String> cols = entry.getValue();
+            List<String> missing = requestedCols.stream().filter(c -> !cols.contains(c)).toList();
+            if (!missing.isEmpty() && missing.size() < requestedCols.size()) {
+                lines.add(entry.getKey() + " lacks [" + String.join(", ", missing) + "]");
+            }
+        }
+        return String.join("\n", lines);
     }
 
     private boolean hasTable(Map<String, Set<String>> allowlistByTable, String tableName) {
