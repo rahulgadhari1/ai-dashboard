@@ -16,6 +16,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
@@ -23,6 +24,9 @@ import java.util.concurrent.ConcurrentHashMap;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class AgentService {
     private static final long DISCOVERY_CACHE_TTL_SEC = 120L;
+    private static final Pattern FILE_INTENT_PATTERN = Pattern.compile(
+            "(?i)\\b(file|files|download|csv|xlsx|xls|pdf|parquet|sheet|workbook|export|attachment)\\b"
+    );
 
     private record DiscoveryCacheEntry(List<DiscoveryResult> results, long expiresAtSec) {}
 
@@ -54,7 +58,12 @@ public class AgentService {
             List<DiscoveryResult> sources = discoverCached(prompt);
             long discMs = elapsedMs(discStart);
 
-            if (sourceDiscoveryService.isExplicitFileRequest(prompt)) {
+            boolean hasFileDiscoveryMatch = sources.stream()
+                    .anyMatch(x -> "FILE".equalsIgnoreCase(x.getSource()));
+
+            if (sourceDiscoveryService.isExplicitFileRequest(prompt)
+                    || FILE_INTENT_PATTERN.matcher(prompt).find()
+                    || hasFileDiscoveryMatch) {
                 String p = prompt.toLowerCase(Locale.ROOT);
                 if (p.contains("analyze") || p.contains("analyse") || p.contains("profile") || p.contains("summarize")) {
                     DiscoveryResult file = sources.stream()
@@ -66,7 +75,10 @@ public class AgentService {
                     }
                     return analyzeFile(prompt, intent, file);
                 }
-                return fileSearch(prompt);
+                DashboardResponse fileResp = fileSearch(prompt);
+                log.info("File search completed. discoveryMs={}, totalMs={}, files={}",
+                        discMs, elapsedMs(startNs), fileResp.getRecordCount());
+                return fileResp;
             }
             DashboardResponse response = database(prompt, intent);
             log.info("Analysis completed. discoveryMs={}, totalMs={}, records={}",
@@ -260,14 +272,17 @@ public class AgentService {
     }
 
     private DashboardResponse dashboard(String prompt, QueryIntent intent, List data, String sql) {
-        DashboardDecision decision = visualizationDecisionEngine.decide(prompt, data);
-        Map kpis = kpiGeneratorService.generate(decision, data);
-        List insights = insightGeneratorService.generateInsights(decision, data);
+        List safeData = data == null ? Collections.emptyList() : data;
+        DashboardDecision decision = visualizationDecisionEngine.decide(prompt, safeData);
+        Map kpis = kpiGeneratorService.generate(decision, safeData);
+        List insights = insightGeneratorService.generateInsights(decision, safeData);
         DashboardSummary summary = sql.startsWith("LOCAL_FILE")
-                ? summaryBuilder.build(intent, data)
-                : summaryBuilder.build(intent, data, sql);
-        DashboardLayout layout = layoutAgentService.generateLayout(prompt, summary);
-        Map datasets = dataAssembler.buildDatasets(prompt, data, kpis);
+                ? summaryBuilder.build(intent, safeData)
+                : summaryBuilder.build(intent, safeData, sql);
+        DashboardLayout layout = safeData.isEmpty()
+                ? null
+                : layoutAgentService.generateLayout(prompt, summary);
+        Map datasets = dataAssembler.buildDatasets(prompt, safeData, kpis);
 
         String resolvedChartType = decision.getChartType().name();
         Object assembledChartType = datasets.get("chartType");
@@ -275,15 +290,15 @@ public class AgentService {
             resolvedChartType = s;
         }
         log.info("Resolved chartType={} for prompt='{}', records={}",
-                resolvedChartType, prompt, data == null ? 0 : data.size());
+                resolvedChartType, prompt, safeData.size());
 
         return DashboardResponse.builder()
                 .prompt(prompt)
                 .sql(sql)
                 .chartType(resolvedChartType)
                 .intent(intent)
-                .recordCount(data == null ? 0 : data.size())
-                .records(data == null ? Collections.emptyList() : data)
+                .recordCount(safeData.size())
+                .records(safeData)
                 .insights(insights)
                 .kpis(kpis)
                 .layout(layout)
