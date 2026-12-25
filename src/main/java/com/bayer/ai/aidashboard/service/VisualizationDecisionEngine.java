@@ -13,6 +13,8 @@ import java.util.*;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class VisualizationDecisionEngine {
 
+    private static final int MAX_MULTI_SERIES_CARDINALITY = 25;
+
     public DashboardDecision decide(String question) {
         return decide(question, Collections.emptyList());
     }
@@ -160,7 +162,7 @@ public class VisualizationDecisionEngine {
                 distinctSeries.add(String.valueOf(row.get(seriesCol)));
             }
         }
-        return distinctSeries.size() > 1;
+        return distinctSeries.size() > 1 && distinctSeries.size() <= MAX_MULTI_SERIES_CARDINALITY;
     }
 
     private boolean isDateLike(Object value) {

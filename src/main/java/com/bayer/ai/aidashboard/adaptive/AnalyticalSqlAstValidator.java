@@ -25,8 +25,10 @@ import java.util.regex.Pattern;
 
 /**
  * Generic structural and schema-grounded AST guard.
- * Validates temporal contracts, qualified/unqualified column references against SchemaSnapshot,
- * CTE alias scoping, join-key compatibility, and PostgreSQL date-interval operand safety.
+ * Validates temporal contracts, per-CTE alias isolation, CTE output projections,
+ * scalar subqueries in predicates and correlations, declared FROM/JOIN aliases,
+ * qualified/unqualified column references against SchemaSnapshot, join-key compatibility,
+ * and date-interval safety.
  */
 @Service
 @Slf4j
@@ -47,6 +49,10 @@ public class AnalyticalSqlAstValidator {
                     + "|interval\\s+'[^']+'\\s*(?:<=|>=|<|>|=|!=|<>)\\s*(?:[a-z0-9_$.]+\\s*-\\s*current_date|current_date\\s*-\\s*[a-z0-9_$.]+)"
     );
 
+    private static final Pattern SCALAR_SUBQUERY_IN_PREDICATE = Pattern.compile(
+            "(?is)\\b(?:=|!=|<>|<=|>=|<|>|between)\\s*\\(\\s*select\\b"
+    );
+
     private static final Pattern QUALIFIED_REF_PATTERN = Pattern.compile(
             "(?i)\\b([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)\\b"
     );
@@ -55,12 +61,28 @@ public class AnalyticalSqlAstValidator {
             "(?is)(?:with|,\\s*)([a-z_][a-z0-9_]*)\\s*(?:\\(([^)]*)\\))?\\s+as\\s*\\("
     );
 
+    private static final Pattern SCALAR_SUBQUERY_PATTERN = Pattern.compile(
+            "(?is)\\(\\s*select\\b.+?\\bfrom\\b.+?\\)"
+    );
+
+    private static final Pattern TOP_LEVEL_SELECT_ALIAS_PATTERN = Pattern.compile(
+            "(?is)(?:,|\\b[a-z_][a-z0-9_]*\\.[a-z_][a-z0-9_]*|\\))\\s+as\\s+([a-z_][a-z0-9_]*)\\b"
+    );
+
     private static final Pattern FROM_OR_JOIN_ALIAS_PATTERN = Pattern.compile(
             "(?i)\\b(?:from|join)\\s+(?:([a-z_][a-z0-9_]*)\\.)?([a-z_][a-z0-9_]*)(?:\\s+(?:as\\s+)?([a-z_][a-z0-9_]*))?"
     );
 
+    private static final Pattern DERIVED_TABLE_ALIAS_PATTERN = Pattern.compile(
+            "(?i)\\)\\s+(?:as\\s+)?([a-z_][a-z0-9_]*)\\b"
+    );
+
     private static final Pattern JOIN_ON_PAIR_PATTERN = Pattern.compile(
             "(?i)\\b([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)\\s*=\\s*([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)"
+    );
+
+    private static final Pattern SIMPLE_SELECT_BLOCK_PATTERN = Pattern.compile(
+            "(?is)\\bselect\\b(.+?)\\bfrom\\b\\s+([a-z0-9_.,\\s]+?)(?=\\bwhere\\b|\\bgroup\\s+by\\b|\\border\\s+by\\b|\\)|$)"
     );
 
     private static final Pattern SELF_RATIO_PATTERN = Pattern.compile(
@@ -69,7 +91,18 @@ public class AnalyticalSqlAstValidator {
 
     private static final Set<String> SQL_KEYWORDS_OR_SCHEMAS = Set.of(
             "public", "information_schema", "pg_catalog", "dbo", "sys",
-            "select", "from", "where", "join", "on", "and", "or", "as", "case", "when", "then", "else", "end"
+            "select", "from", "where", "join", "on", "and", "or", "as", "case", "when", "then", "else", "end",
+            "group", "order", "having", "limit", "offset", "union", "intersect", "except", "left", "right", "inner", "outer", "full", "cross"
+    );
+
+    private static final Set<String> NON_COLUMN_WORDS = Set.of(
+            "select", "from", "where", "group", "by", "order", "having", "limit", "offset",
+            "join", "inner", "left", "right", "full", "cross", "on", "using", "and", "or", "not",
+            "in", "is", "null", "true", "false", "case", "when", "then", "else", "end", "as",
+            "distinct", "cast", "over", "partition", "rows", "range", "between", "current_date",
+            "current_timestamp", "interval", "sum", "count", "avg", "min", "max", "coalesce",
+            "nullif", "rank", "dense_rank", "row_number", "asc", "desc", "with", "union", "all",
+            "numeric", "integer", "int", "bigint", "decimal", "date", "timestamp", "text", "varchar"
     );
 
     private static final Pattern JOIN_PATTERN = Pattern.compile("(?i)\\bjoin\\b");
@@ -171,6 +204,10 @@ public class AnalyticalSqlAstValidator {
                 errors.add("Invalid date-interval comparison (date minus date is integer days, not INTERVAL)");
             }
 
+            if (SCALAR_SUBQUERY_IN_PREDICATE.matcher(fullSqlLower).find()) {
+                errors.add("Scalar subquery in comparison/BETWEEN predicate is not allowed");
+            }
+
             if (SELF_RATIO_PATTERN.matcher(fullSqlLower).find()) {
                 errors.add("Degenerate ratio detected (numerator equals denominator)");
             }
@@ -187,7 +224,10 @@ public class AnalyticalSqlAstValidator {
                 if (isTemporalTerm(term) && (hasTimeBucket || !requiresTimeBucketing)) {
                     continue;
                 }
-                if (containsIdentifier(fullSqlLower, norm(term).replace(' ', '_'))) {
+                String normTerm = norm(term).replace(' ', '_');
+                if (containsIdentifier(fullSqlLower, normTerm)
+                        || containsIdentifier(fullSqlLower, normTerm + "_id")
+                        || containsIdentifier(fullSqlLower, normTerm + "_name")) {
                     continue;
                 }
                 errors.add("Missing grouping concept: " + term);
@@ -302,20 +342,67 @@ public class AnalyticalSqlAstValidator {
         }
 
         Map<String, Set<String>> cteOutputColumns = new LinkedHashMap<>();
+        Set<String> cteStarOutputs = new HashSet<>();
+        List<CteSpan> cteSpans = new ArrayList<>();
         Matcher cteMatcher = CTE_BLOCK_PATTERN.matcher(sqlLower);
         while (cteMatcher.find()) {
             String cteName = cteMatcher.group(1).toLowerCase(Locale.ROOT);
-            Set<String> explicitCols = new LinkedHashSet<>();
+            int openParen = sqlLower.indexOf('(', cteMatcher.end() - 1);
+            int closeParen = openParen >= 0 ? findMatchingCloseParen(sqlLower, openParen) : -1;
+            String cteBody = (openParen >= 0 && closeParen > openParen)
+                    ? sqlLower.substring(openParen + 1, closeParen)
+                    : "";
+
+            Set<String> projectedCols = new LinkedHashSet<>();
             if (cteMatcher.group(2) != null && !cteMatcher.group(2).isBlank()) {
                 for (String part : cteMatcher.group(2).split(",")) {
                     String col = part.trim().toLowerCase(Locale.ROOT);
-                    if (!col.isBlank()) explicitCols.add(col);
+                    if (!col.isBlank()) projectedCols.add(col);
+                }
+            } else if (!cteBody.isBlank()) {
+                extractCteProjectedColumns(cteBody, projectedCols, cteStarOutputs, cteName);
+            }
+            cteOutputColumns.put(cteName, projectedCols);
+            if (openParen >= 0 && closeParen > openParen) {
+                cteSpans.add(new CteSpan(cteName, openParen + 1, closeParen));
+            }
+        }
+
+        Set<String> visibleCtesSoFar = new HashSet<>();
+        for (CteSpan span : cteSpans) {
+            String cteBody = sqlLower.substring(span.start, span.end);
+            Set<String> localAliases = collectDeclaredAliases(cteBody);
+            localAliases.addAll(visibleCtesSoFar);
+            Matcher refMatcher = QUALIFIED_REF_PATTERN.matcher(cteBody);
+            while (refMatcher.find()) {
+                String qualifier = refMatcher.group(1).toLowerCase(Locale.ROOT);
+                if (SQL_KEYWORDS_OR_SCHEMAS.contains(qualifier)) continue;
+                if (!localAliases.contains(qualifier) && !tableColumns.containsKey(qualifier)) {
+                    errors.add("Out-of-scope alias '" + qualifier + "' in CTE '" + span.name + "'");
                 }
             }
-            cteOutputColumns.put(cteName, explicitCols);
+            visibleCtesSoFar.add(span.name);
+        }
+
+        int lastCteEnd = cteSpans.isEmpty() ? 0 : cteSpans.get(cteSpans.size() - 1).end + 1;
+        String outerSql = lastCteEnd < sqlLower.length() ? sqlLower.substring(lastCteEnd) : sqlLower;
+        Set<String> outerAliases = collectDeclaredAliases(outerSql);
+        Matcher subqMatcher = SCALAR_SUBQUERY_PATTERN.matcher(outerSql);
+        while (subqMatcher.find()) {
+            String subq = subqMatcher.group();
+            Set<String> innerAliases = collectDeclaredAliases(subq);
+            Matcher refMatcher = QUALIFIED_REF_PATTERN.matcher(subq);
+            while (refMatcher.find()) {
+                String qualifier = refMatcher.group(1).toLowerCase(Locale.ROOT);
+                if (SQL_KEYWORDS_OR_SCHEMAS.contains(qualifier)) continue;
+                if (!innerAliases.contains(qualifier) && outerAliases.contains(qualifier)) {
+                    errors.add("Correlated subquery references outer alias '" + qualifier + "'");
+                }
+            }
         }
 
         Map<String, String> aliasToSource = new HashMap<>();
+        Set<String> declaredAliases = new HashSet<>();
         Matcher aliasMatcher = FROM_OR_JOIN_ALIAS_PATTERN.matcher(sqlLower);
         while (aliasMatcher.find()) {
             String tableOrCte = aliasMatcher.group(2).toLowerCase(Locale.ROOT);
@@ -323,6 +410,16 @@ public class AnalyticalSqlAstValidator {
             if (!SQL_KEYWORDS_OR_SCHEMAS.contains(tableOrCte)) {
                 aliasToSource.put(alias, tableOrCte);
                 aliasToSource.putIfAbsent(tableOrCte, tableOrCte);
+                declaredAliases.add(alias);
+                declaredAliases.add(tableOrCte);
+            }
+        }
+
+        Matcher derivedAliasMatcher = DERIVED_TABLE_ALIAS_PATTERN.matcher(sqlLower);
+        while (derivedAliasMatcher.find()) {
+            String alias = derivedAliasMatcher.group(1).toLowerCase(Locale.ROOT);
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(alias)) {
+                declaredAliases.add(alias);
             }
         }
 
@@ -333,18 +430,24 @@ public class AnalyticalSqlAstValidator {
             if (SQL_KEYWORDS_OR_SCHEMAS.contains(qualifier)) {
                 continue;
             }
+            if (!declaredAliases.contains(qualifier) && !cteOutputColumns.containsKey(qualifier) && !tableColumns.containsKey(qualifier)) {
+                errors.add("Undeclared table alias '" + qualifier + "' in " + qualifier + "." + col);
+                continue;
+            }
             String resolvedSource = aliasToSource.getOrDefault(qualifier, qualifier);
             if (tableColumns.containsKey(resolvedSource)) {
                 if (!tableColumns.get(resolvedSource).contains(col)) {
                     errors.add("Unknown column reference " + qualifier + "." + col + " (table " + resolvedSource + ")");
                 }
-            } else if (cteOutputColumns.containsKey(resolvedSource)) {
+            } else if (cteOutputColumns.containsKey(resolvedSource) && !cteStarOutputs.contains(resolvedSource)) {
                 Set<String> cteCols = cteOutputColumns.get(resolvedSource);
                 if (!cteCols.isEmpty() && !cteCols.contains(col)) {
-                    errors.add("Unknown CTE column reference " + qualifier + "." + col);
+                    errors.add("Column " + qualifier + "." + col + " is not projected by its CTE/derived table");
                 }
             }
         }
+
+        validateUnqualifiedColumnsInSimpleBlocks(tableColumns, cteOutputColumns, sqlLower, errors);
 
         if (snapshot.foreignKeys() != null && !snapshot.foreignKeys().isEmpty()) {
             Set<String> allowedPairs = new HashSet<>();
@@ -378,6 +481,137 @@ public class AnalyticalSqlAstValidator {
                 boolean sameKeyName = lCol.equals(rCol) && lCol.endsWith("_id");
                 if (!allowedPairs.contains(fwd) && !allowedPairs.contains(rev) && !sameKeyName) {
                     errors.add("Unverified join predicate: " + lAlias + "." + lCol + " = " + rAlias + "." + rCol);
+                }
+            }
+        }
+    }
+
+    private void extractCteProjectedColumns(
+            String cteBody,
+            Set<String> projectedCols,
+            Set<String> cteStarOutputs,
+            String cteName
+    ) {
+        Matcher selectFrom = Pattern.compile("(?is)^\\s*select\\b(.+?)\\bfrom\\b").matcher(cteBody);
+        if (!selectFrom.find()) return;
+        String list = selectFrom.group(1);
+        if (list.contains("*")) {
+            cteStarOutputs.add(cteName);
+            return;
+        }
+        int depth = 0;
+        StringBuilder current = new StringBuilder();
+        List<String> items = new ArrayList<>();
+        for (int i = 0; i < list.length(); i++) {
+            char ch = list.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') depth = Math.max(0, depth - 1);
+            if (ch == ',' && depth == 0) {
+                items.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        if (!current.isEmpty()) items.add(current.toString());
+
+        for (String raw : items) {
+            String item = raw.trim();
+            if (item.isEmpty()) continue;
+            Matcher asAlias = Pattern.compile("(?is)^.+\\bas\\s+([a-z_][a-z0-9_]*)\\s*$").matcher(item);
+            if (asAlias.matches()) {
+                projectedCols.add(asAlias.group(1).toLowerCase(Locale.ROOT));
+                continue;
+            }
+            Matcher qualCol = Pattern.compile("(?is)^(?:[a-z_][a-z0-9_]*\\.)?([a-z_][a-z0-9_]*)\\s*$").matcher(item);
+            if (qualCol.matches()) {
+                projectedCols.add(qualCol.group(1).toLowerCase(Locale.ROOT));
+                continue;
+            }
+            Matcher implicitAlias = TOP_LEVEL_SELECT_ALIAS_PATTERN.matcher("x " + item);
+            if (implicitAlias.find()) {
+                projectedCols.add(implicitAlias.group(1).toLowerCase(Locale.ROOT));
+            }
+        }
+    }
+
+    private Set<String> collectDeclaredAliases(String sqlSlice) {
+        Set<String> aliases = new HashSet<>();
+        Matcher m = FROM_OR_JOIN_ALIAS_PATTERN.matcher(sqlSlice);
+        while (m.find()) {
+            String src = m.group(2).toLowerCase(Locale.ROOT);
+            String alias = m.group(3) == null ? src : m.group(3).toLowerCase(Locale.ROOT);
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(src)) {
+                aliases.add(src);
+                aliases.add(alias);
+            }
+        }
+        Matcher dm = DERIVED_TABLE_ALIAS_PATTERN.matcher(sqlSlice);
+        while (dm.find()) {
+            String alias = dm.group(1).toLowerCase(Locale.ROOT);
+            if (!SQL_KEYWORDS_OR_SCHEMAS.contains(alias)) {
+                aliases.add(alias);
+            }
+        }
+        return aliases;
+    }
+
+    private int findMatchingCloseParen(String text, int openIndex) {
+        int depth = 0;
+        for (int i = openIndex; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') {
+                depth--;
+                if (depth == 0) return i;
+            }
+        }
+        return -1;
+    }
+
+    private record CteSpan(String name, int start, int end) {}
+
+    private void validateUnqualifiedColumnsInSimpleBlocks(
+            Map<String, Set<String>> tableColumns,
+            Map<String, Set<String>> cteOutputColumns,
+            String sqlLower,
+            List<String> errors
+    ) {
+        Matcher blockMatcher = SIMPLE_SELECT_BLOCK_PATTERN.matcher(sqlLower);
+        while (blockMatcher.find()) {
+            String selectPart = blockMatcher.group(1);
+            if (selectPart.contains("*")) continue;
+            String fromPart = blockMatcher.group(2);
+
+            Set<String> allowedInBlock = new HashSet<>();
+            Set<String> aliasesInBlock = new HashSet<>();
+            Matcher srcMatcher = FROM_OR_JOIN_ALIAS_PATTERN.matcher("from " + fromPart);
+            boolean allKnown = true;
+            while (srcMatcher.find()) {
+                String src = srcMatcher.group(2).toLowerCase(Locale.ROOT);
+                String alias = srcMatcher.group(3) == null ? src : srcMatcher.group(3).toLowerCase(Locale.ROOT);
+                if (SQL_KEYWORDS_OR_SCHEMAS.contains(src)) continue;
+                aliasesInBlock.add(alias);
+                if (tableColumns.containsKey(src)) {
+                    allowedInBlock.addAll(tableColumns.get(src));
+                } else if (cteOutputColumns.containsKey(src) && !cteOutputColumns.get(src).isEmpty()) {
+                    allowedInBlock.addAll(cteOutputColumns.get(src));
+                } else {
+                    allKnown = false;
+                }
+            }
+            if (!allKnown || allowedInBlock.isEmpty()) continue;
+
+            String stripped = selectPart.replaceAll("(?i)\\bas\\s+[a-z_][a-z0-9_]*", " ")
+                    .replaceAll("(?i)\\b[a-z_][a-z0-9_]*\\.[a-z_][a-z0-9_]*", " ");
+            Matcher wordMatcher = Pattern.compile("\\b([a-z_][a-z0-9_]*)\\b(?!\\s*\\()").matcher(stripped);
+            while (wordMatcher.find()) {
+                String tok = wordMatcher.group(1).toLowerCase(Locale.ROOT);
+                if (NON_COLUMN_WORDS.contains(tok) || aliasesInBlock.contains(tok) || cteOutputColumns.containsKey(tok)) {
+                    continue;
+                }
+                if (!allowedInBlock.contains(tok) && tok.contains("_")) {
+                    errors.add("Unknown unqualified column '" + tok + "' in block referencing " + aliasesInBlock);
                 }
             }
         }

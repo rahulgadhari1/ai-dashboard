@@ -16,6 +16,8 @@ import java.util.*;
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class DashboardDataAssembler {
 
+    private static final int MAX_SERIES = 10;
+
     public Map buildDatasets(List records, Map kpis) {
         return buildDatasets(null, records, kpis);
     }
@@ -72,49 +74,77 @@ public class DashboardDataAssembler {
 
             List seriesList = new ArrayList();
             if (seriesCol != null) {
-                Map seriesMap = new LinkedHashMap();
+                Map<String, Map<String, BigDecimal>> seriesMap = new LinkedHashMap<>();
+                Map<String, BigDecimal> seriesTotals = new LinkedHashMap<>();
                 for (Object item : records) {
                     if (!(item instanceof Map row)) continue;
                     String sKey = row.get(seriesCol) == null ? "Other" : String.valueOf(row.get(seriesCol));
                     String lbl = formatLabel(row.get(timeCol));
                     BigDecimal val = toBigDecimal(row.get(measureCol));
-                    Map perLabel = (Map) seriesMap.computeIfAbsent(sKey, ignored -> new LinkedHashMap());
-                    BigDecimal prev = (BigDecimal) perLabel.getOrDefault(lbl, BigDecimal.ZERO);
-                    perLabel.put(lbl, prev.add(val));
+                    Map<String, BigDecimal> perLabel = seriesMap.computeIfAbsent(sKey, ignored -> new LinkedHashMap<>());
+                    perLabel.put(lbl, perLabel.getOrDefault(lbl, BigDecimal.ZERO).add(val));
+                    seriesTotals.put(sKey, seriesTotals.getOrDefault(sKey, BigDecimal.ZERO).add(val));
                 }
 
-                for (Object entryObj : seriesMap.entrySet()) {
-                    Map.Entry entry = (Map.Entry) entryObj;
-                    Map perLabel = (Map) entry.getValue();
-                    List values = new ArrayList();
-                    for (Object lblObj : labels) {
-                        values.add(perLabel.getOrDefault(lblObj, BigDecimal.ZERO));
+                List<String> topKeys = seriesTotals.entrySet().stream()
+                        .sorted((a, b) -> b.getValue().compareTo(a.getValue()))
+                        .map(Map.Entry::getKey)
+                        .toList();
+
+                Set<String> keepKeys = new LinkedHashSet<>(topKeys.subList(0, Math.min(MAX_SERIES, topKeys.size())));
+                Map<String, BigDecimal> otherPerLabel = new LinkedHashMap<>();
+                boolean hasOther = false;
+
+                for (Map.Entry<String, Map<String, BigDecimal>> entry : seriesMap.entrySet()) {
+                    String key = entry.getKey();
+                    Map<String, BigDecimal> perLabel = entry.getValue();
+                    if (keepKeys.contains(key)) {
+                        List<BigDecimal> values = new ArrayList<>(labels.size());
+                        for (Object lblObj : labels) {
+                            values.add(perLabel.getOrDefault(String.valueOf(lblObj), BigDecimal.ZERO));
+                        }
+                        Map<String, Object> seriesItem = new LinkedHashMap<>();
+                        seriesItem.put("name", key);
+                        seriesItem.put("label", key);
+                        seriesItem.put("data", values);
+                        seriesList.add(seriesItem);
+                    } else {
+                        hasOther = true;
+                        for (Map.Entry<String, BigDecimal> pt : perLabel.entrySet()) {
+                            otherPerLabel.put(pt.getKey(), otherPerLabel.getOrDefault(pt.getKey(), BigDecimal.ZERO).add(pt.getValue()));
+                        }
                     }
-                    Map seriesItem = new LinkedHashMap();
-                    seriesItem.put("name", entry.getKey());
-                    seriesItem.put("label", entry.getKey());
-                    seriesItem.put("data", values);
-                    seriesList.add(seriesItem);
+                }
+
+                if (hasOther) {
+                    List<BigDecimal> values = new ArrayList<>(labels.size());
+                    for (Object lblObj : labels) {
+                        values.add(otherPerLabel.getOrDefault(String.valueOf(lblObj), BigDecimal.ZERO));
+                    }
+                    Map<String, Object> otherItem = new LinkedHashMap<>();
+                    otherItem.put("name", "Other");
+                    otherItem.put("label", "Other");
+                    otherItem.put("data", values);
+                    seriesList.add(otherItem);
                 }
 
                 String resolvedType = seriesList.size() > 1 ? "MULTI_LINE_CHART" : "LINE_CHART";
                 datasets.put("chartType", resolvedType);
                 datasets.put("seriesDimension", seriesCol);
-                log.info("Assembled chartType={}, timeCol={}, seriesCol={}, measureCol={}, labels={}, seriesCount={}",
-                        resolvedType, timeCol, seriesCol, measureCol, labels.size(), seriesList.size());
+                log.info("Assembled chartType={}, timeCol={}, seriesCol={}, measureCol={}, labels={}, seriesCount={} (raw={})",
+                        resolvedType, timeCol, seriesCol, measureCol, labels.size(), seriesList.size(), seriesMap.size());
             } else {
-                Map totals = new LinkedHashMap();
+                Map<String, BigDecimal> totals = new LinkedHashMap<>();
                 for (Object item : records) {
                     if (!(item instanceof Map row)) continue;
                     String lbl = formatLabel(row.get(timeCol));
-                    BigDecimal prev = (BigDecimal) totals.getOrDefault(lbl, BigDecimal.ZERO);
-                    totals.put(lbl, prev.add(toBigDecimal(row.get(measureCol))));
+                    totals.put(lbl, totals.getOrDefault(lbl, BigDecimal.ZERO).add(toBigDecimal(row.get(measureCol))));
                 }
-                List values = new ArrayList();
+                List<BigDecimal> values = new ArrayList<>(labels.size());
                 for (Object lblObj : labels) {
-                    values.add(totals.getOrDefault(lblObj, BigDecimal.ZERO));
+                    values.add(totals.getOrDefault(String.valueOf(lblObj), BigDecimal.ZERO));
                 }
-                Map seriesItem = new LinkedHashMap();
+                Map<String, Object> seriesItem = new LinkedHashMap<>();
                 seriesItem.put("name", measureCol);
                 seriesItem.put("label", measureCol);
                 seriesItem.put("data", values);

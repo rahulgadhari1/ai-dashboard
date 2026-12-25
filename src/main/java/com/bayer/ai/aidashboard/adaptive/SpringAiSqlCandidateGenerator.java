@@ -87,19 +87,15 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         }
 
         Map<String, Set<String>> allowlistByTable = new LinkedHashMap<>();
-        StringBuilder catalog = new StringBuilder();
         for (var t : tablesToInclude) {
             String tableKey = normalizeTableKey(t.schema(), t.name());
             Set<String> cols = new LinkedHashSet<>();
-            catalog.append(tableKey).append(" (");
             if (t.columns() != null) {
                 for (var c : t.columns()) {
                     if (c.name() == null || c.name().isBlank()) continue;
                     cols.add(c.name().toLowerCase(Locale.ROOT));
-                    catalog.append(c.name()).append(':').append(c.jdbcType()).append(", ");
                 }
             }
-            catalog.append(")\n");
             allowlistByTable.put(tableKey, cols);
         }
 
@@ -115,8 +111,22 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 .map(e -> e.getKey() + " -> [" + String.join(", ", e.getValue()) + "]")
                 .collect(Collectors.joining("\n"));
 
+        List<String> allowedJoins = relevantFks.stream()
+                .map(fk -> fk.sourceTable().toLowerCase(Locale.ROOT) + "." + fk.sourceColumn().toLowerCase(Locale.ROOT)
+                        + " = " + fk.targetTable().toLowerCase(Locale.ROOT) + "." + fk.targetColumn().toLowerCase(Locale.ROOT))
+                .distinct()
+                .toList();
+
+        String joinsSection = allowedJoins.isEmpty()
+                ? "NONE (use matching *_id only if no FK exists)"
+                : String.join("\n", allowedJoins);
+
+        List<String> boundedExamples = ((diagnostic != null && !diagnostic.isBlank()) || examples == null)
+                ? List.of()
+                : examples.stream().limit(1).toList();
+
         String bucketDirective = temporalContract.requiresTimeBucketing()
-                ? "Honor the requested time-series buckets in SEMANTIC PLAN."
+                ? "Honor the requested time-series buckets in SEMANTIC_PLAN."
                 : "When no time-series bucket is requested, do NOT use DATE_TRUNC, EXTRACT, date_part, strftime, or to_char in GROUP BY or SELECT projections; only use date comparisons in WHERE/CASE when filtering.";
 
         String lookbackDirective = temporalContract.hasLookbackWindows()
@@ -129,12 +139,14 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 Generate exactly one read-only SELECT statement for the supplied database dialect.
                 STRICT SCHEMA LOCK:
                 - Use ONLY tables in ALLOWED_TABLES and columns in ALLOWED_COLUMNS.
-                - Every qualified reference (alias.col) MUST exist on that exact underlying table or CTE.
-                - Every JOIN MUST use FOREIGN_KEYS or matching *_id keys; never join unrelated IDs (e.g. campaign_id to product_id) or write correlated subqueries in WHERE.
-                - Never copy a column from one fact table onto another fact table.
+                - Every qualified (alias.col) and unqualified column MUST exist on that exact underlying table or CTE.
+                - Every CTE must explicitly project every join key and output column referenced by outer queries.
+                - Every alias referenced in SELECT/WHERE/GROUP BY/ORDER BY/ON MUST be explicitly declared in that SAME query block (never reference an outer alias inside a CTE or write correlated scalar subqueries).
+                - Every JOIN MUST use ALLOWED_JOINS (or matching *_id keys only when ALLOWED_JOINS is NONE); never join unrelated IDs.
+                - If a fact table lacks a requested dimension column, aggregate that fact at its actual grain and bridge via ALLOWED_JOINS; never copy or invent columns.
                 - Aggregate independent facts in separate CTEs at their compatible grain before joining.
                 - Never compute a ratio with identical numerator and denominator (e.g. x / NULLIF(x, 0)).
-                - Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC PLAN.
+                - Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC_PLAN.
                 """ + bucketDirective + "\n"
                 + (lookbackDirective.isBlank() ? "" : lookbackDirective + "\n")
                 + dialectDateRule + "\n"
@@ -142,18 +154,17 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 Every non-aggregated column in a SELECT with GROUP BY must appear in GROUP BY (or use an aggregate/window function).
                 Do NOT use window RANGE BETWEEN INTERVAL frames.
                 For ranked or top-N queries, compute aggregates in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE, and filter/order in the outer query.
-                Only return UNRESOLVED if a required concept cannot be represented with ALLOWED_COLUMNS and FOREIGN_KEYS.
+                Only return UNRESOLVED if a required concept cannot be represented with ALLOWED_COLUMNS and ALLOWED_JOINS.
                 Return SQL only. No markdown code fences. No trailing semicolon.
                 """;
 
         String userPrompt = "DIALECT: " + schema.dialect()
-                + "\nALLOWED_TABLES:\n" + String.join(", ", allowlistByTable.keySet())
+                + "\nALLOWED_TABLES: " + String.join(", ", allowlistByTable.keySet())
                 + "\nALLOWED_COLUMNS:\n" + allowlistBlock
-                + "\nSCHEMA:\n" + catalog
-                + "\nFOREIGN_KEYS:\n" + relevantFks
-                + "\nSEMANTIC PLAN:\n" + semanticPrompt
+                + "\nALLOWED_JOINS:\n" + joinsSection
+                + "\nSEMANTIC_PLAN:\n" + semanticPrompt
                 + formatMetricGuidance(resolved, question)
-                + (examples == null || examples.isEmpty() ? "" : "\nAPPROVED SQL EXAMPLES:\n" + examples)
+                + (boundedExamples.isEmpty() ? "" : "\nAPPROVED_EXAMPLE:\n" + boundedExamples)
                 + "\nQUESTION:\n" + question
                 + (diagnostic == null || diagnostic.isBlank() ? "" : "\nREPAIR_CONSTRAINTS:\n" + diagnostic);
 

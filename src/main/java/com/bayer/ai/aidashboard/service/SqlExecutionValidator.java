@@ -11,11 +11,17 @@ import org.springframework.stereotype.Service;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class SqlExecutionValidator {
+
+    private static final Pattern SCALAR_SUBQUERY_IN_PREDICATE = Pattern.compile(
+            "(?is)\\b(?:=|!=|<>|<=|>=|<|>|between)\\s*\\(\\s*select\\b"
+    );
+
     private final JdbcTemplate jdbc;
     private final SqlSafetyService safety;
     private final DatabaseConnectionRegistry connections;
@@ -35,6 +41,11 @@ public class SqlExecutionValidator {
         } catch (Exception e) {
             log.warn("SQL safety check failed for connection={}: {}", connectionId, e.getMessage());
             return ValidationResult.failure(e.getMessage());
+        }
+
+        if (SCALAR_SUBQUERY_IN_PREDICATE.matcher(candidate).find()) {
+            log.warn("SQL planning rejected scalar subquery in predicate for connection={}", connectionId);
+            return ValidationResult.failure("Scalar subqueries in comparison/BETWEEN predicates are not allowed; use explicit CTE joins");
         }
 
         try (Connection c = connections.get(connectionId).getConnection()) {

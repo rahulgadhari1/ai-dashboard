@@ -28,7 +28,31 @@ import java.util.stream.Collectors;
 public class AdaptiveSqlOrchestrator {
 
     private static final Pattern MISSING_COL_PATTERN = Pattern.compile(
-            "(?i)column\\s+([a-z0-9_.]+)\\s+does not exist"
+            "(?i)(?:column\\s+\"?([a-z0-9_.]+)\"?\\s+does not exist|unknown(?:\\s+unqualified)?\\s+column(?:\\s+reference)?\\s+'?([a-z0-9_.]+)'?)"
+    );
+
+    private static final Pattern PG_HINT_PATTERN = Pattern.compile(
+            "(?i)Hint:\\s*([^\n]+)"
+    );
+
+    private static final Pattern CTE_PROJ_PATTERN = Pattern.compile(
+            "(?i)Column\\s+([a-z0-9_.]+)\\s+is not projected by its CTE/derived table"
+    );
+
+    private static final Pattern CORRELATED_SUBQ_PATTERN = Pattern.compile(
+            "(?i)Correlated subquery references outer alias '([a-z0-9_]+)'"
+    );
+
+    private static final Pattern UNDECLARED_ALIAS_PATTERN = Pattern.compile(
+            "(?i)(?:undeclared table alias\\s+'([a-z0-9_]+)'|missing FROM-clause entry for table\\s+\"([a-z0-9_]+)\")"
+    );
+
+    private static final Pattern OUT_OF_SCOPE_CTE_REF_PATTERN = Pattern.compile(
+            "(?i)out-of-scope alias '([a-z0-9_]+)' in cte '([a-z0-9_]+)'"
+    );
+
+    private static final Pattern TABLE_HINT_PATTERN = Pattern.compile(
+            "(?i)\\(table\\s+([a-z0-9_]+)\\)"
     );
 
     private static final Pattern WINDOW_IN_WHERE_PATTERN = Pattern.compile(
@@ -445,7 +469,30 @@ public class AdaptiveSqlOrchestrator {
         if (lower.contains("date-interval") || (lower.contains("operator does not exist") && lower.contains("interval"))) {
             return "date_interval_type_mismatch";
         }
+        if (lower.contains("scalar subquery in comparison/between")) return "scalar_subquery_predicate";
         if (lower.contains("unverified join predicate")) return "invalid_join_predicate";
+        Matcher subqMatcher = CORRELATED_SUBQ_PATTERN.matcher(message);
+        if (subqMatcher.find()) {
+            return "correlated_subquery:" + subqMatcher.group(1).toLowerCase(Locale.ROOT);
+        }
+        Matcher cteProjMatcher = CTE_PROJ_PATTERN.matcher(message);
+        if (cteProjMatcher.find()) {
+            return "cte_missing_proj:" + cteProjMatcher.group(1).toLowerCase(Locale.ROOT);
+        }
+        Matcher cteRefMatcher = OUT_OF_SCOPE_CTE_REF_PATTERN.matcher(message);
+        if (cteRefMatcher.find()) {
+            return "out_of_scope_cte_ref:" + cteRefMatcher.group(2).toLowerCase(Locale.ROOT) + "." + cteRefMatcher.group(1).toLowerCase(Locale.ROOT);
+        }
+        Matcher aliasMatcher = UNDECLARED_ALIAS_PATTERN.matcher(message);
+        if (aliasMatcher.find()) {
+            String alias = aliasMatcher.group(1) != null ? aliasMatcher.group(1) : aliasMatcher.group(2);
+            return "undeclared_alias:" + alias.toLowerCase(Locale.ROOT);
+        }
+        Matcher colMatcher = MISSING_COL_PATTERN.matcher(message);
+        if (colMatcher.find()) {
+            String ref = colMatcher.group(1) != null ? colMatcher.group(1) : colMatcher.group(2);
+            return "missing_col:" + ref.toLowerCase(Locale.ROOT);
+        }
         if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
             return "missing_or_out_of_scope_column";
         }
@@ -454,45 +501,89 @@ public class AdaptiveSqlOrchestrator {
 
     private String buildRepairDiagnostic(SchemaSnapshot snapshot, String schemaLessons, String currentFailure) {
         StringBuilder sb = new StringBuilder();
-        String lower = currentFailure == null ? "" : currentFailure.toLowerCase(Locale.ROOT);
+        String safeFailure = currentFailure == null ? "" : currentFailure;
+        String lower = safeFailure.toLowerCase(Locale.ROOT);
 
-        Matcher badColMatcher = MISSING_COL_PATTERN.matcher(currentFailure == null ? "" : currentFailure);
-        if (badColMatcher.find()) {
-            sb.append("FORBIDDEN_REF: ").append(badColMatcher.group(1)).append(" does not exist. ");
+        if (lower.contains("scalar subquery in comparison/between")) {
+            sb.append("FORBIDDEN_SCALAR_SUBQUERY: Never use (SELECT ...) inside =, <, >, or BETWEEN; use explicit CTE joins. ");
         }
+
+        Matcher subqMatcher = CORRELATED_SUBQ_PATTERN.matcher(safeFailure);
+        if (subqMatcher.find()) {
+            sb.append("FORBIDDEN_CORRELATED_SUBQUERY: Replace scalar subqueries referencing '")
+                    .append(subqMatcher.group(1)).append("' with explicit CTE joins. ");
+        }
+
+        Matcher cteProjMatcher = CTE_PROJ_PATTERN.matcher(safeFailure);
+        if (cteProjMatcher.find()) {
+            sb.append("FORBIDDEN_CTE_REF: '").append(cteProjMatcher.group(1))
+                    .append("' is not projected by its CTE; project it inside the CTE or join the source table directly. ");
+        }
+
+        Matcher cteRefMatcher = OUT_OF_SCOPE_CTE_REF_PATTERN.matcher(safeFailure);
+        if (cteRefMatcher.find()) {
+            sb.append("FORBIDDEN_CORRELATION: Do not reference '").append(cteRefMatcher.group(1))
+                    .append("' inside CTE '").append(cteRefMatcher.group(2))
+                    .append("'. Move date/range filtering to the outer query or join the CTE explicitly. ");
+        }
+
+        Matcher aliasMatcher = UNDECLARED_ALIAS_PATTERN.matcher(safeFailure);
+        if (aliasMatcher.find()) {
+            String badAlias = aliasMatcher.group(1) != null ? aliasMatcher.group(1) : aliasMatcher.group(2);
+            sb.append("FORBIDDEN_ALIAS: ").append(badAlias)
+                    .append(" is not declared in FROM/JOIN. Use the exact alias declared in the FROM/JOIN clause. ");
+        }
+
+        Matcher badColMatcher = MISSING_COL_PATTERN.matcher(safeFailure);
+        if (badColMatcher.find()) {
+            String badRef = badColMatcher.group(1) != null ? badColMatcher.group(1) : badColMatcher.group(2);
+            sb.append("FORBIDDEN_REF: ").append(badRef).append(" does not exist. ");
+        }
+
+        Matcher hintMatcher = PG_HINT_PATTERN.matcher(safeFailure);
+        if (hintMatcher.find()) {
+            sb.append("DB_HINT: ").append(hintMatcher.group(1).trim()).append(". ");
+        }
+
+        Matcher tableHintMatcher = TABLE_HINT_PATTERN.matcher(safeFailure);
+        String targetTable = tableHintMatcher.find() ? tableHintMatcher.group(1).toLowerCase(Locale.ROOT) : null;
+
         if (lower.contains("time bucketing")) {
             sb.append("MANDATORY FIX: Remove DATE_TRUNC/EXTRACT from GROUP BY and SELECT projections; keep date predicates only in WHERE/CASE. ");
         }
         if (lower.contains("date-interval") || (lower.contains("operator does not exist") && lower.contains("interval"))) {
-            sb.append("MANDATORY FIX: Use expiry_date <= CURRENT_DATE + INTERVAL '90 days' (never date - CURRENT_DATE < INTERVAL). ");
+            sb.append("MANDATORY FIX: Compare DATE columns against CURRENT_DATE +/- INTERVAL 'N days' (never date - CURRENT_DATE < INTERVAL). ");
         }
         if (lower.contains("fact-to-fact") || lower.contains("multiplication")) {
-            sb.append("MANDATORY FIX: Pre-aggregate each fact source in separate CTEs before joining; never correlate subqueries on mismatched IDs. ");
+            sb.append("MANDATORY FIX: Pre-aggregate each fact source in separate CTEs before joining; avoid correlated subqueries in WHERE. ");
         }
         if (lower.contains("unverified join predicate")) {
-            sb.append("MANDATORY FIX: Join only via FOREIGN_KEYS or matching *_id columns; never join campaign_id to product_id. ");
+            sb.append("MANDATORY FIX: Join only via ALLOWED_JOINS (or matching *_id keys when NONE). ");
         }
         if (lower.contains("missing grouping concept")) {
-            sb.append("MANDATORY FIX: Include every requested grouping concept (e.g. campaign_id / campaign_name) in CTE GROUP BY and final SELECT. ");
+            sb.append("MANDATORY FIX: Include every requested grouping concept (or its *_id / *_name column) in CTE GROUP BY and final SELECT. ");
         }
         if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
-            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. ");
+            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. If a fact table lacks a requested dimension, aggregate that fact at its actual grain and bridge via ALLOWED_JOINS. ");
             if (snapshot != null && snapshot.tables() != null) {
                 String compactCols = snapshot.tables().stream()
-                        .limit(10)
+                        .filter(t -> targetTable == null || (t.name() != null && t.name().equalsIgnoreCase(targetTable)))
+                        .limit(targetTable == null ? 10 : 1)
                         .map(t -> t.name() + "(" + (t.columns() == null ? "" : t.columns().stream()
                                 .map(SchemaSnapshot.ColumnInfo::name)
                                 .collect(Collectors.joining(","))) + ")")
                         .collect(Collectors.joining("; "));
-                sb.append("Schema: ").append(compactCols).append(". ");
+                if (!compactCols.isBlank()) {
+                    sb.append("Valid columns: ").append(compactCols).append(". ");
+                }
             }
         }
         if (schemaLessons != null && !schemaLessons.isBlank()) {
             sb.append(schemaLessons);
         }
-        if (currentFailure != null && !currentFailure.isBlank()) {
+        if (!safeFailure.isBlank()) {
             if (!sb.isEmpty()) sb.append(" | ");
-            sb.append("Latest error: ").append(currentFailure);
+            sb.append("Latest error: ").append(safeFailure);
         }
         return sb.toString();
     }

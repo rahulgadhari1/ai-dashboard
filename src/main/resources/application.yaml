@@ -22,8 +22,8 @@ spring:
         options:
           model: dashboard-agent
           temperature: 0
-          num-ctx: 4096
-          num-predict: 512
+          num-ctx: 8192
+          num-predict: 768
 
     mcp:
       server:
@@ -42,8 +42,8 @@ logging:
   level:
     org.springframework.ai: WARN
     org.hibernate.SQL: WARN
-    #com.bayer.ai.aidashboard: INFO
-    com.bayer.ai.aidashboard: DEBUG
+    com.bayer.ai.aidashboard: INFO
+    # com.bayer.ai.aidashboard.adaptive: DEBUG
 
 dashboard:
   semantic:
@@ -55,6 +55,7 @@ dashboard:
     default-connection: default
     allowed-connections: default
     use-primary-learning-store: false
+    max-attempts: 2
     intent-enrichment:
       skip-when-resolved: true
   learning:

@@ -12,6 +12,7 @@ import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.*;
 
 @Service
@@ -66,10 +67,13 @@ public class AgentService {
         } catch (AnalyticalClarificationException ex) {
             return message(prompt, ex.getMessage(), "CLARIFICATION");
         } catch (Exception ex) {
-            log.error("Analysis failed for prompt='{}' after {} ms: {}", prompt, elapsedMs(startNs), ex.getMessage(), ex);
-            String detail = (ex.getMessage() == null || ex.getMessage().isBlank())
+            String sqlState = findSqlState(ex);
+            log.error("Analysis failed for prompt='{}' after {} ms [SQLSTATE={}]: {}",
+                    prompt, elapsedMs(startNs), sqlState == null ? "N/A" : sqlState, ex.getMessage(), ex);
+            String baseDetail = (ex.getMessage() == null || ex.getMessage().isBlank())
                     ? ex.getClass().getSimpleName()
                     : ex.getMessage();
+            String detail = sqlState == null ? baseDetail : "[SQLSTATE=" + sqlState + "] " + baseDetail;
             return message(prompt, detail, "ERROR");
         }
     }
@@ -103,6 +107,15 @@ public class AgentService {
 
         markExecutedApprovedSafely(prompt, sql, data);
         return dashboard(prompt, intent, data, sql);
+    }
+
+    private String findSqlState(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof SQLException sqlEx && sqlEx.getSQLState() != null) {
+                return sqlEx.getSQLState();
+            }
+        }
+        return null;
     }
 
     private void markExecutedApprovedSafely(String prompt, String sql, List data) {

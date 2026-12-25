@@ -3,11 +3,16 @@ package com.bayer.ai.aidashboard.model;
 import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.io.IOException;
 import java.util.List;
 
 @Data
@@ -43,8 +48,10 @@ public class WidgetDefinition {
     // Widget Dimensions
     // ==========================================
 
+    @JsonDeserialize(using = LenientGridDimensionDeserializer.class)
     private Integer width;
 
+    @JsonDeserialize(using = LenientGridDimensionDeserializer.class)
     private Integer height;
 
     // ==========================================
@@ -83,4 +90,28 @@ public class WidgetDefinition {
     // ==========================================
 
     private List<String> columns;
+
+    public static class LenientGridDimensionDeserializer extends JsonDeserializer<Integer> {
+        @Override
+        public Integer deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
+            String raw = p.getValueAsString();
+            if (raw == null || raw.isBlank()) {
+                return null;
+            }
+            String trimmed = raw.trim();
+            if (trimmed.endsWith("%")) {
+                try {
+                    double pct = Double.parseDouble(trimmed.substring(0, trimmed.length() - 1).trim());
+                    return Math.max(1, Math.min(12, (int) Math.round(pct / 100.0 * 12.0)));
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
+            try {
+                return (int) Math.round(Double.parseDouble(trimmed));
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+    }
 }

@@ -14,9 +14,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Conservative AST-assisted correction of an unambiguous CTE column owner.
+ * Conservative AST-assisted correction of an unambiguous CTE/derived-table column owner.
  * It never guesses physical-table columns and never invents projections.
- * A correction is accepted only if parsing and the existing scope validator pass.
+ * A correction is accepted only if parsing and all existing validators pass.
  */
 @Service
 @RequiredArgsConstructor
@@ -27,8 +27,11 @@ public class DeterministicSqlRepairService {
     private final SqlSafetyService sqlSafetyService;
     private final SqlAnalyticsSemanticValidator semanticValidator;
 
-    private static final Pattern ERROR = Pattern.compile(
+    private static final Pattern CTE_PROJ_ERROR = Pattern.compile(
             "(?i)^Column\\s+([A-Za-z_][A-Za-z_0-9]*)\\.([A-Za-z_][A-Za-z_0-9]*)\\s+is not projected by its CTE/derived table$");
+
+    private static final Pattern QUALIFIED_UNKNOWN_ERROR = Pattern.compile(
+            "(?i)(?:Unknown column reference|column)\\s+([A-Za-z_][A-Za-z_0-9]*)\\.([A-Za-z_][A-Za-z_0-9]*)(?:\\s+does not exist)?");
 
     /** Returns unchanged SQL when no provably safe repair is available. */
     public String repair(String sql, List<String> validationErrors, AnalyticalPlan plan) {
@@ -42,8 +45,14 @@ public class DeterministicSqlRepairService {
             String candidate = sql;
             boolean changed = false;
             for (String error : new LinkedHashSet<>(validationErrors)) {
-                Matcher m = ERROR.matcher(error.trim());
-                if (!m.matches()) continue;
+                String trimmed = error == null ? "" : error.trim();
+                Matcher m = CTE_PROJ_ERROR.matcher(trimmed);
+                boolean fromUnknownRef = false;
+                if (!m.matches()) {
+                    m = QUALIFIED_UNKNOWN_ERROR.matcher(trimmed);
+                    if (!m.find()) continue;
+                    fromUnknownRef = true;
+                }
                 String badAlias = norm(m.group(1)), column = norm(m.group(2));
                 // Never repair when the same alias is declared in multiple scopes.
                 List<QueryScope> owners = scopes.stream()
@@ -51,6 +60,7 @@ public class DeterministicSqlRepairService {
                 if (owners.size() != 1) continue;
                 QueryScope scope = owners.get(0);
                 Set<String> badProjection = scope.sources.get(badAlias);
+                if (fromUnknownRef && badProjection == null) continue; // physical table: never guess
                 if (badProjection == null || badProjection.contains(column) || badProjection.contains("*")) continue;
                 List<String> alternatives = scope.sources.entrySet().stream()
                         .filter(e -> !e.getKey().equals(badAlias))
@@ -73,10 +83,9 @@ public class DeterministicSqlRepairService {
             ValidationResult scopeResult = sqlScopeValidator.validate(candidate);
             ValidationResult metadataResult = sqlMetadataValidator.validate(candidate);
             ValidationResult semanticResult = semanticValidator.validate(plan, candidate);
-            // Accept only when the entire validation pipeline passes. Otherwise the
-            // original SQL remains available for plan-aware Ollama repair.
             if (!scopeResult.isValid() || !metadataResult.isValid() || !semanticResult.isValid()) {
-                log.info("Deterministic candidate did not pass all validators; deferring to LLM repair");
+                log.info("Deterministic candidate rejected (scope={}, metadata={}, semantic={}); deferring to LLM repair",
+                        scopeResult.isValid(), metadataResult.isValid(), semanticResult.isValid());
                 return sql;
             }
             return candidate;
