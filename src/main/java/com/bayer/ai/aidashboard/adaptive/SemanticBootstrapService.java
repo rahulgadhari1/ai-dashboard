@@ -12,6 +12,8 @@ import java.util.*;
 public class SemanticBootstrapService {
     private final SchemaKnowledgeService knowledge;
     private final JdbcTemplate learningJdbcTemplate;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SemanticDefinitionReconciliationService reconciliation;
 
     @Value("${dashboard.adaptive.bootstrap-status:PROPOSED}")
     private String bootstrapStatus;
@@ -27,6 +29,7 @@ public class SemanticBootstrapService {
 
     public BootstrapResult bootstrap(String connectionId) {
         SchemaSnapshot snapshot = knowledge.current(connectionId);
+        if (reconciliation != null) reconciliation.reconcile(connectionId);
         String targetStatus = normalizeStatus(bootstrapStatus);
         int inserted = 0, existing = 0;
 

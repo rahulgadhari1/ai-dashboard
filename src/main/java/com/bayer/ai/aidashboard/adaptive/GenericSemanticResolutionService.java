@@ -24,6 +24,18 @@ public class GenericSemanticResolutionService {
             "ratio", "rate", "return", "roas", "roi", "ctr", "efficiency"
     );
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private AnalyticalRequirementExtractionService requirementExtractor;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private GenericExpressionResolutionService expressionResolver;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.context.ApplicationEventPublisher expressionEvents;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SemanticDefinitionReconciliationService reconciliation;
+
     private final SchemaKnowledgeService knowledge;
     private final SemanticDefinitionRepository definitions;
 
@@ -40,6 +52,10 @@ public class GenericSemanticResolutionService {
         log.info("Resolving semantic concepts. connection={}, fingerprint={}, question='{}'",
                 connectionId, snapshot.fingerprint(), question);
 
+        if (reconciliation != null) {
+            try { reconciliation.reconcile(connectionId); }
+            catch (RuntimeException ex) { log.warn("Semantic reconciliation failed: {}",ex.getMessage()); }
+        }
         List<SemanticDefinitionRepository.Definition> approved =
                 definitions.approved(
                         connectionId,
@@ -291,7 +307,60 @@ public class GenericSemanticResolutionService {
             unresolved.add("No approved semantic concepts matched this question");
         }
 
+        // Reconcile the full user request against actual resolved bindings.
+        // Never infer a formula from similarly named measures.
+        if (requirementExtractor != null) {
+            try {
+                List<String> catalogTerms = approved == null ? List.of() : approved.stream()
+                        .map(SemanticDefinitionRepository.Definition::term)
+                        .filter(Objects::nonNull).distinct().toList();
+                var requirements = requirementExtractor.extract(question, catalogTerms);
+                for (String required : requirements.dimensions()) {
+                    if (!hasExactTerm(dimensions, required))
+                        unresolved.add("Unresolved dimension: " + required);
+                }
+                Set<String> expressionTerms = new LinkedHashSet<>(requirements.calculations());
+                // Derived quantities can be described as measures by the extractor.
+                for (String required : requirements.measures()) {
+                    if (!hasExactTerm(measures, required)) expressionTerms.add(required);
+                }
+                Set<String> approvedExpressions = new LinkedHashSet<>();
+                if (expressionResolver != null && !expressionTerms.isEmpty()) {
+                    var result = expressionResolver.resolve(connectionId, snapshot.fingerprint(),
+                            expressionTerms, measures);
+                    approvedExpressions.addAll(result.resolved().keySet());
+                }
+                Set<String> missingExpressions = new LinkedHashSet<>(expressionTerms);
+                missingExpressions.removeAll(approvedExpressions);
+                if (expressionEvents != null && !missingExpressions.isEmpty()) {
+                    try {
+                        expressionEvents.publishEvent(new GenericExpressionBootstrapRunner.MissingExpressions(
+                                connectionId, snapshot.fingerprint(), List.copyOf(missingExpressions)));
+                        log.info("Expression bootstrap requested for {} unresolved concepts", missingExpressions.size());
+                    } catch (RuntimeException bootstrapFailure) {
+                        log.warn("Expression bootstrap event failed: {}", bootstrapFailure.getMessage());
+                    }
+                }
+                for (String required : requirements.measures()) {
+                    if (!hasExactTerm(measures, required) && !hasCalculation(calculations, required)
+                            && !approvedExpressions.contains(required))
+                        unresolved.add("Unresolved measure: " + required);
+                }
+                for (String required : requirements.calculations()) {
+                    if (!hasCalculation(calculations, required) && !approvedExpressions.contains(required))
+                        unresolved.add("Unresolved calculation (approved expression required): " + required);
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Requirement extraction unavailable: {}", ex.getMessage());
+                unresolved.add("Unable to verify complete analytical requirements");
+            }
+        } else {
+            unresolved.add("Analytical requirement extractor not configured");
+        }
         boolean clarification = !unresolved.isEmpty();
+        for (var calculation : calculations) {
+            calculation.asExpression();
+        }
         log.info("Semantic resolution complete. connection={}, dimensions={}, measures={}, calculations={}, clarification={}, unresolved={}",
                 connectionId, dimensions.size(), measures.size(), calculations.size(), clarification, unresolved);
 
@@ -309,6 +378,16 @@ public class GenericSemanticResolutionService {
                         + String.join("; ", unresolved)
                         : null
         );
+    }
+
+    private boolean hasExactTerm(List<ResolvedAnalyticalRequest.Binding> bindings, String required) {
+        String expected = normalize(required);
+        return bindings.stream().anyMatch(b -> expected.equals(normalize(b.businessTerm())));
+    }
+
+    private boolean hasCalculation(List<ResolvedAnalyticalRequest.Calculation> calculations, String required) {
+        String expected = normalize(required);
+        return calculations.stream().anyMatch(c -> expected.equals(normalize(c.businessTerm())));
     }
 
     private void addUniqueBinding(

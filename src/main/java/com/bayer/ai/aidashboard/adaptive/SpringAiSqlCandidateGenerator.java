@@ -67,12 +67,24 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
     public String generateResolved(String question, SchemaSnapshot schema,
                                    ResolvedAnalyticalRequest resolved, String semanticPrompt,
                                    List<String> examples, String diagnostic) {
+        return generateResolved(question, schema, resolved, semanticPrompt, examples, diagnostic,
+                CompiledExpressionPlan.empty(resolved));
+    }
+
+    public String generateResolved(String question, SchemaSnapshot schema,
+                                   ResolvedAnalyticalRequest resolved, String semanticPrompt,
+                                   List<String> examples, String diagnostic,
+                                   CompiledExpressionPlan expressions) {
+        if (!schema.fingerprint().equals(expressions.schemaFingerprint())
+                || !schema.connectionId().equals(expressions.connectionId()))
+            throw new IllegalArgumentException("Expression plan schema/connection mismatch");
         if (resolved.needsClarification()
                 || !schema.fingerprint().equals(resolved.schemaFingerprint())
                 || !schema.connectionId().equals(resolved.connectionId())) {
             throw new IllegalArgumentException("Semantic bindings unresolved or schema changed");
         }
 
+        SemanticExpressionPreflight.requireValid(resolved);
         AnalyticalTemporalContract temporalContract = temporalContractAdapter.resolve(resolved);
         SchemaGraphService.SchemaGraph graph = schemaGraphService.build(schema);
         Set<String> relevantTables = collectRelevantTables(schema, resolved, graph);
@@ -189,6 +201,8 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 + "\nALLOWED_JOINS:\n" + joinsSection
                 + (absenceSummary.isBlank() ? "" : "\nCOLUMN_ABSENCE_NOTES:\n" + absenceSummary)
                 + "\nSEMANTIC_PLAN:\n" + semanticPrompt
+                + "\nAPPROVED_COMPILED_EXPRESSIONS (preserve exact formula semantics):\n"
+                + expressions.sqlByTerm()
                 + formatMetricGuidance(resolved, question)
                 + (boundedExamples.isEmpty() ? "" : "\nAPPROVED_EXAMPLE:\n" + boundedExamples)
                 + "\nQUESTION:\n" + question

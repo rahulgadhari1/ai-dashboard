@@ -77,6 +77,7 @@ public class StructuredAnalyticalIntentService {
         if (base.needsClarification()) {
             return base;
         }
+        SemanticExpressionPreflight.requireValid(base);
         if (shouldFastPath(base)) {
             return base;
         }

@@ -81,6 +81,13 @@ public class AdaptiveSqlOrchestrator {
     @Value("${dashboard.adaptive.max-attempts:2}")
     private int maxAttempts = 2;
 
+    @Autowired(required = false)
+    private GenericExpressionResolutionService expressionResolver;
+    @Autowired(required = false)
+    private AnalyticalExpressionSqlCompiler expressionCompiler;
+    @Autowired(required = false)
+    private AnalyticalRequirementExtractionService requirementExtractor;
+
     private final SchemaKnowledgeService knowledge;
     private final DatabaseConnectionRegistry connections;
     private final DialectRegistry dialects;
@@ -145,10 +152,14 @@ public class AdaptiveSqlOrchestrator {
         );
 
         if (resolved.needsClarification()) {
-            throw new IllegalArgumentException(resolved.clarificationQuestion());
+            throw new IllegalArgumentException("Analytical request requires approved semantic definitions. "
+                    + "Any newly proposed expressions remain PENDING and cannot be executed. "
+                    + resolved.clarificationQuestion());
         }
 
-        conceptCoverage.check(resolved).requireComplete();
+        CompiledExpressionPlan expressionPlan = compileApprovedExpressions(resolved, snapshot);
+        conceptCoverage.check(resolved, expressionPlan.sqlByTerm().keySet()).requireComplete();
+        SemanticExpressionPreflight.requireValid(resolved);
 
         AnalyticalTemporalContract temporalContract = temporalContractAdapter.resolve(resolved);
         String requirements = semanticPrompts.build(resolved);
@@ -218,14 +229,11 @@ public class AdaptiveSqlOrchestrator {
 
             List attemptExamples = attempt == 1 ? examples : List.of();
 
-            String sql = generator.generateResolved(
-                    question,
-                    snapshot,
-                    resolved,
-                    requirements,
-                    attemptExamples,
-                    diagnostic
-            );
+            String sql = generator instanceof SpringAiSqlCandidateGenerator springGenerator
+                    ? springGenerator.generateResolved(question, snapshot, resolved, requirements,
+                            attemptExamples, diagnostic, expressionPlan)
+                    : generator.generateResolved(question, snapshot, resolved, requirements,
+                            attemptExamples, diagnostic);
 
             String normalizedSql = normalizeSqlCandidate(sql);
             String canonicalKey = canonicalSqlKey(normalizedSql);
@@ -327,6 +335,32 @@ public class AdaptiveSqlOrchestrator {
         throw new IllegalStateException(
                 "No valid SQL after attempts (elapsed=" + elapsedMs(startNs) + "ms). Last failure: " + lastFailure
         );
+    }
+
+    private CompiledExpressionPlan compileApprovedExpressions(ResolvedAnalyticalRequest request,
+                                                              SchemaSnapshot snapshot) {
+        if (expressionResolver == null || expressionCompiler == null || requirementExtractor == null)
+            return CompiledExpressionPlan.empty(request);
+        List<String> catalog = new java.util.ArrayList<>();
+        for (var b : request.measures()) catalog.add(b.businessTerm());
+        for (var c : request.calculations()) catalog.add(c.businessTerm());
+        var requirements = requirementExtractor.extract(request.originalQuestion(), catalog);
+        Set<String> required = new LinkedHashSet<>(requirements.calculations());
+        for (String measure : requirements.measures()) {
+            boolean bound = request.measures().stream().anyMatch(b -> b.businessTerm().equalsIgnoreCase(measure));
+            if (!bound) required.add(measure);
+        }
+        if (required.isEmpty()) return CompiledExpressionPlan.empty(request);
+        var resolution = expressionResolver.resolve(request.connectionId(), request.schemaFingerprint(),
+                required, request.measures());
+        resolution.requireComplete();
+        java.util.Map<String, ResolvedAnalyticalRequest.Binding> bindings = new java.util.LinkedHashMap<>();
+        for (var binding : request.measures()) bindings.put(binding.businessTerm(), binding);
+        java.util.Map<String, String> compiled = new java.util.LinkedHashMap<>();
+        for (var entry : resolution.resolved().entrySet()) {
+            compiled.put(entry.getKey(), expressionCompiler.compile(entry.getValue(), bindings, java.util.Map.of()));
+        }
+        return new CompiledExpressionPlan(request.connectionId(), snapshot.fingerprint(), compiled);
     }
 
     private String formatPipelineIssue(SqlPipelineIssue issue) {

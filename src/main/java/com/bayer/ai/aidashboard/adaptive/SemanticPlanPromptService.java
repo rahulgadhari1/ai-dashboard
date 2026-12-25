@@ -16,6 +16,8 @@ public class SemanticPlanPromptService {
                 + "\nVERIFIED DIMENSIONS: " + request.dimensions()
                 + "\nVERIFIED MEASURES: " + request.measures()
                 + "\nVERIFIED CALCULATIONS: " + request.calculations()
+                + "\nCALCULATION EXPRESSIONS (only approved operands): "
+                + request.calculations().stream().map(ResolvedAnalyticalRequest.Calculation::asExpression).toList()
                 + "\nFILTERS: " + request.filters()
                 + "\nTIME: " + request.timeRequirements()
                 + "\nRANKINGS: " + request.rankings()

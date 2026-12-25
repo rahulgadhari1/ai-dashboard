@@ -39,7 +39,20 @@ public record ResolvedAnalyticalRequest(
     public record Binding(String businessTerm, String schema, String table, String column,
                           String jdbcType, String role, String aggregation) {}
     public record Calculation(String businessTerm, String operator, String numeratorTerm,
-                              String denominatorTerm, String zeroDivisionPolicy) {}
+                              String denominatorTerm, String zeroDivisionPolicy) {
+        public AnalyticalExpression asExpression() {
+            if (!"DIVIDE".equalsIgnoreCase(operator))
+                throw new IllegalArgumentException("Unregistered calculation operator: " + operator);
+            if (numeratorTerm == null || numeratorTerm.isBlank() || denominatorTerm == null || denominatorTerm.isBlank())
+                throw new IllegalArgumentException("Missing approved calculation operands: " + businessTerm);
+            return new AnalyticalExpression(businessTerm, AnalyticalExpression.Operator.DIVIDE,
+                    List.of(reference(numeratorTerm), reference(denominatorTerm)), null, null, null);
+        }
+        private static AnalyticalExpression reference(String term) {
+            return new AnalyticalExpression(term, AnalyticalExpression.Operator.REFERENCE,
+                    List.of(), term, null, null);
+        }
+    }
     public record FilterRequirement(String dimensionTerm, String operator, String literal) {}
     public record TimeRequirement(String dimensionTerm, String granularity,
                                   String startInclusive, String endExclusive) {}

@@ -75,6 +75,10 @@ public class SemanticConceptCoverageService {
     }
 
     public CoverageResult check(ResolvedAnalyticalRequest resolved) {
+        return check(resolved, Set.of());
+    }
+
+    public CoverageResult check(ResolvedAnalyticalRequest resolved, Set<String> verifiedExpressions) {
         if (resolved == null || resolved.needsClarification()) {
             return CoverageResult.rejected(List.of("Semantic resolution incomplete"));
         }
@@ -112,6 +116,10 @@ public class SemanticConceptCoverageService {
 
         Set<String> boundMeasures = names(resolved.measures());
         Set<String> boundCalculations = new LinkedHashSet<>();
+        for (String term : verifiedExpressions) {
+            String normalized = normalize(term);
+            if (!normalized.isBlank()) boundCalculations.add(normalized);
+        }
         for (var calculation : resolved.calculations()) {
             boundCalculations.add(normalize(calculation.businessTerm()));
         }
@@ -173,7 +181,7 @@ public class SemanticConceptCoverageService {
                             || ("dimensions".equals(key) && hasTimeRequirement && isTemporalConcept(conceptText))
                             || ("measures".equals(key) && matchesApproved(boundCalculations, conceptText))
 
-                            || ("measures".equals(key) && isRegistryOrSchemaDerivableMeasure(resolved, boundMeasures, conceptText))
+                            
                             ;
                     if (!covered) {
                         missing.add(key + ": " + conceptText);

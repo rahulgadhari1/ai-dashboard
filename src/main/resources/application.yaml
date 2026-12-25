@@ -49,6 +49,9 @@ dashboard:
   semantic:
     bootstrap:
       enabled: false
+    expression-bootstrap:
+      enabled: true
+      max-proposals-per-request: 8
   adaptive:
     enabled: true
     fallback-to-legacy: false

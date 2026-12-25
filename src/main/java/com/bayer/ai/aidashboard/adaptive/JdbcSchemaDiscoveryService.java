@@ -39,7 +39,13 @@ public class JdbcSchemaDiscoveryService {
             tables.sort(Comparator.comparing(t -> Objects.toString(t.schema(), "") + "." + t.name()));
             keys.sort(Comparator.comparing(k -> Objects.toString(k.sourceSchema(), "") + k.sourceTable() + k.sourceColumn()));
             String dialect = md.getDatabaseProductName();
-            String material = dialect + "|" + md.getDatabaseMajorVersion() + "|" + tables + "|" + keys;
+            String material = dialect + "|" + md.getDatabaseMajorVersion() + "|" +
+                    tables.stream().map(t -> t.catalog() + "." + t.schema() + "." + t.name() + ":" + t.type()
+                            + ":" + t.columns().stream().map(c -> c.name() + ":" + c.jdbcType() + ":" + c.nullable())
+                            .sorted().toList()).sorted().toList() + "|" +
+                    keys.stream().map(k -> k.sourceSchema() + "." + k.sourceTable() + "." + k.sourceColumn()
+                            + "->" + k.targetSchema() + "." + k.targetTable() + "." + k.targetColumn()
+                            + ":" + k.keyName()).sorted().toList();
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(material.getBytes(StandardCharsets.UTF_8));
             return new SchemaSnapshot(connectionId, dialect, HexFormat.of().formatHex(hash), List.copyOf(tables), List.copyOf(keys));
