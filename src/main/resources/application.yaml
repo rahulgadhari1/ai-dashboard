@@ -42,7 +42,7 @@ logging:
   level:
     org.springframework.ai: WARN
     org.hibernate.SQL: WARN
-    com.bayer.ai.aidashboard: INFO
+    com.bayer.ai.aidashboard: DEBUG
     # com.bayer.ai.aidashboard.adaptive: DEBUG
 
 dashboard:

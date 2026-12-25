@@ -7,15 +7,22 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class SourceDiscoveryService {
+    private static final long CACHE_TTL_SEC = 120L;
+
+    private record CacheEntry(List<DiscoveryResult> results, long expiresAtSec) {}
+
     private final DataAssetRepository assetRepository;
     private final SchemaMetadataService schemaMetadataService;
+    private final Map<String, CacheEntry> cache = new ConcurrentHashMap<>();
 
     private static final Set<String> STOP_WORDS = Set.of(
             "show", "give", "list", "what", "which", "with", "from", "the", "and", "for",
@@ -26,10 +33,16 @@ public class SourceDiscoveryService {
 
     public List<DiscoveryResult> discover(String prompt) {
         if (prompt == null || prompt.isBlank()) return List.of();
+        String key = normalize(prompt);
+        long now = Instant.now().getEpochSecond();
+        CacheEntry entry = cache.get(key);
+        if (entry != null && now < entry.expiresAtSec()) {
+            return entry.results();
+        }
+
         List<DiscoveryResult> results = new ArrayList<>();
         boolean fileRequest = isExplicitFileRequest(prompt);
 
-        // Do not make incidental filename matches compete with database tables.
         if (fileRequest) {
             for (DataAssetEntity asset : assetRepository.findAll()) {
                 if (asset == null || asset.getAssetName() == null) continue;
@@ -55,7 +68,9 @@ public class SourceDiscoveryService {
         log.info("Discovery candidates: {}", results.size());
         results.forEach(r -> log.info("SOURCE={} NAME={} SCORE={}",
                 r.getSource(), r.getName(), r.getScore()));
-        return results;
+        List<DiscoveryResult> immutable = List.copyOf(results);
+        cache.put(key, new CacheEntry(immutable, now + CACHE_TTL_SEC));
+        return immutable;
     }
 
     /** Retains all database candidates; no single-source truncation. */

@@ -32,6 +32,16 @@ public class SemanticConceptCoverageService {
     private static final Set<String> DERIVABLE_CALC_TOKENS = Set.of(
             "ratio", "rate", "return", "roas", "roi", "ctr", "margin", "share", "contribution", "velocity", "efficiency"
     );
+    private static final Set<String> TEMPORAL_DERIVABLE_MEASURE_TOKENS = Set.of(
+            "expiry", "expire", "expiring", "expiration", "aging", "age",
+            "window", "rolling", "lookback", "velocity", "deficit", "shortage", "gap"
+    );
+    private static final Set<String> VALUE_AMOUNT_TOKENS = Set.of(
+            "revenue", "sale", "sales", "amount", "value", "total"
+    );
+    private static final List<String> INTERNAL_TABLE_PREFIXES = List.of(
+            "ai_", "flyway_", "liquibase_", "schema_migrations", "pg_"
+    );
 
     private final ChatClient chatClient;
     private final ObjectMapper mapper;
@@ -180,9 +190,9 @@ public class SemanticConceptCoverageService {
                     boolean covered = matchesApproved(entry.getValue(), conceptText)
                             || ("dimensions".equals(key) && hasTimeRequirement && isTemporalConcept(conceptText))
                             || ("measures".equals(key) && matchesApproved(boundCalculations, conceptText))
-
-                            
-                            ;
+                            || ("measures".equals(key) && isRegistryOrSchemaDerivableMeasure(resolved, boundMeasures, conceptText))
+                            || ("measures".equals(key) && isValueFamilyMeasureCovered(resolved, conceptText))
+                            || ("calculations".equals(key) && isDerivableCalculation(resolved, boundMeasures, conceptText));
                     if (!covered) {
                         missing.add(key + ": " + conceptText);
                     }
@@ -216,6 +226,65 @@ public class SemanticConceptCoverageService {
                     "Concept extraction could not be validated: " + ex.getClass().getSimpleName()
                             + ": " + String.valueOf(ex.getMessage())));
         }
+    }
+
+    private boolean isValueFamilyMeasureCovered(ResolvedAnalyticalRequest resolved, String conceptText) {
+        if (resolved == null || knowledge == null) {
+            return false;
+        }
+        Set<String> tokens = singularTokens(normalize(conceptText));
+        if (tokens.stream().noneMatch(VALUE_AMOUNT_TOKENS::contains)) {
+            return false;
+        }
+        SchemaSnapshot snapshot = knowledge.current(resolved.connectionId());
+        if (snapshot == null || snapshot.tables() == null) {
+            return false;
+        }
+
+        Set<String> dimTables = new LinkedHashSet<>();
+        for (var d : resolved.dimensions()) {
+            if (d.table() != null && !d.table().isBlank()) {
+                dimTables.add(d.table().toLowerCase(Locale.ROOT));
+            }
+        }
+        SchemaGraphService.SchemaGraph graph = schemaGraphService.build(snapshot);
+        Set<String> reachable = dimTables.isEmpty() ? Set.of() : graph.reachableTables(dimTables, 2);
+
+        int numericValueCols = 0;
+        for (var table : snapshot.tables()) {
+            if (table.name() == null || table.columns() == null) {
+                continue;
+            }
+            String tLower = table.name().toLowerCase(Locale.ROOT);
+            if (isInternalTable(tLower)) {
+                continue;
+            }
+            if (!reachable.isEmpty() && !reachable.contains(tLower)) {
+                continue;
+            }
+            for (var col : table.columns()) {
+                String cLower = col.name() == null ? "" : col.name().toLowerCase(Locale.ROOT);
+                String jdbc = col.jdbcType() == null ? "" : col.jdbcType().toLowerCase(Locale.ROOT);
+                boolean isNumeric = jdbc.matches(".*(int|bigint|smallint|numeric|decimal|double|float|real|money).*");
+                if (isNumeric && VALUE_AMOUNT_TOKENS.stream().anyMatch(cLower::contains)) {
+                    numericValueCols++;
+                }
+            }
+        }
+        if (numericValueCols >= 1) {
+            log.debug("Allowing value-family measure '{}' via {} reachable numeric columns", conceptText, numericValueCols);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isInternalTable(String tableNameLower) {
+        for (String prefix : INTERNAL_TABLE_PREFIXES) {
+            if (tableNameLower.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isDerivableCalculation(
@@ -290,7 +359,12 @@ public class SemanticConceptCoverageService {
         }
 
         boolean hasTokenOverlap = candTokens.stream().anyMatch(schemaTokens::contains);
-        if (hasNumericProfile && hasTemporalProfile && hasTokenOverlap) {
+        boolean hasGenericTemporalMeasureSignal = hasNumericProfile
+                && hasTemporalProfile
+                && candTokens.stream().anyMatch(t ->
+                TEMPORAL_DERIVABLE_MEASURE_TOKENS.contains(t) || t.startsWith("expir"));
+
+        if (hasNumericProfile && hasTemporalProfile && (hasTokenOverlap || hasGenericTemporalMeasureSignal)) {
             log.debug("Allowing structurally derivable measure '{}' via matching schema column tokens", conceptText);
             return true;
         }

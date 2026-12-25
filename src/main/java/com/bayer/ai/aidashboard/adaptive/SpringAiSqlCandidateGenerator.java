@@ -7,17 +7,28 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Component
 @Slf4j
 public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
+
+    private static final Pattern FORBIDDEN_COLS_BLOCK =
+            Pattern.compile("FORBIDDEN_COLUMNS:\\s*([^.\\n]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FORBIDDEN_JOINS_BLOCK =
+            Pattern.compile("FORBIDDEN_JOIN_PREDICATES:\\s*([^.\\n]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern UNKNOWN_COL_REF =
+            Pattern.compile("Unknown column reference\\s+[a-zA-Z0-9_]+\\.([a-zA-Z0-9_]+)\\s*\\(table\\s+([a-zA-Z0-9_.-]+)\\)",
+                    Pattern.CASE_INSENSITIVE);
 
     private final ChatClient chatClient;
     private final SchemaGraphService schemaGraphService;
@@ -76,8 +87,9 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                                    List<String> examples, String diagnostic,
                                    CompiledExpressionPlan expressions) {
         if (!schema.fingerprint().equals(expressions.schemaFingerprint())
-                || !schema.connectionId().equals(expressions.connectionId()))
+                || !schema.connectionId().equals(expressions.connectionId())) {
             throw new IllegalArgumentException("Expression plan schema/connection mismatch");
+        }
         if (resolved.needsClarification()
                 || !schema.fingerprint().equals(resolved.schemaFingerprint())
                 || !schema.connectionId().equals(resolved.connectionId())) {
@@ -89,19 +101,28 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         SchemaGraphService.SchemaGraph graph = schemaGraphService.build(schema);
         Set<String> relevantTables = collectRelevantTables(schema, resolved, graph);
         Set<String> boundSources = new LinkedHashSet<>();
-        for (var b : resolved.dimensions()) if (b.table() != null) boundSources.add(b.table().toLowerCase(Locale.ROOT));
-        for (var b : resolved.measures()) if (b.table() != null) boundSources.add(b.table().toLowerCase(Locale.ROOT));
-        for (String from : boundSources) for (String to : boundSources) {
-            if (!from.equals(to)) for (var edge : graph.shortestPath(from, to)) {
-                relevantTables.add(edge.fromTable().toLowerCase(Locale.ROOT));
-                relevantTables.add(edge.toTable().toLowerCase(Locale.ROOT));
+        Set<String> measureSources = new LinkedHashSet<>();
+        for (var b : resolved.dimensions()) {
+            if (b.table() != null) boundSources.add(b.table().toLowerCase(Locale.ROOT));
+        }
+        for (var b : resolved.measures()) {
+            if (b.table() != null) {
+                String t = b.table().toLowerCase(Locale.ROOT);
+                boundSources.add(t);
+                measureSources.add(t);
             }
         }
-        if (boundSources.size() > 1) {
-            String anchor = boundSources.iterator().next();
-            for (String target : boundSources) {
-                if (!anchor.equals(target) && graph.shortestPath(anchor, target).isEmpty())
-                    throw new IllegalArgumentException("No verified foreign-key path: " + anchor + " -> " + target);
+
+        if (graph != null && !graph.adjacency().isEmpty()) {
+            for (String from : boundSources) {
+                for (String to : boundSources) {
+                    if (!from.equals(to)) {
+                        for (var edge : graph.shortestPath(from, to)) {
+                            relevantTables.add(edge.fromTable().toLowerCase(Locale.ROOT));
+                            relevantTables.add(edge.toTable().toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
             }
         }
 
@@ -114,17 +135,42 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             tablesToInclude = schema.tables();
         }
 
+        DiagnosticConstraints diagConstraints = extractDiagnosticConstraints(diagnostic);
+
         Map<String, Set<String>> allowlistByTable = new LinkedHashMap<>();
         for (var t : tablesToInclude) {
             String tableKey = normalizeTableKey(t.schema(), t.name());
+            String shortName = t.name() == null ? "" : t.name().toLowerCase(Locale.ROOT).trim();
+            Set<String> blockedCols = diagConstraints.forbiddenColumnsByTable().getOrDefault(shortName, Set.of());
             Set<String> cols = new LinkedHashSet<>();
             if (t.columns() != null) {
                 for (var c : t.columns()) {
                     if (c.name() == null || c.name().isBlank()) continue;
-                    cols.add(c.name().toLowerCase(Locale.ROOT));
+                    String colLower = c.name().toLowerCase(Locale.ROOT);
+                    if (!blockedCols.contains(colLower)) {
+                        cols.add(colLower);
+                    }
                 }
             }
             allowlistByTable.put(tableKey, cols);
+        }
+
+        boolean hasForeignKeys = schema.foreignKeys() != null && !schema.foreignKeys().isEmpty();
+        List<String> disconnectedSources = new ArrayList<>();
+        if (hasForeignKeys && graph != null && !graph.adjacency().isEmpty() && boundSources.size() > 1) {
+            for (String source : boundSources) {
+                boolean hasAllowlistColumns = hasColumnsInAllowlist(allowlistByTable, source);
+                boolean connectedToAny = boundSources.stream()
+                        .anyMatch(other -> !source.equals(other) && !graph.shortestPath(source, other).isEmpty());
+                if (!connectedToAny) {
+                    disconnectedSources.add(source);
+                    log.warn(
+                            "Disconnected FK source '{}' in schema graph (hasAllowlistColumns={}); proceeding with tolerance (ALLOWED_JOINS governs joins)",
+                            source,
+                            hasAllowlistColumns
+                    );
+                }
+            }
         }
 
         List<SchemaSnapshot.ForeignKeyInfo> relevantFks = schema.foreignKeys() == null
@@ -149,12 +195,23 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 ? "NONE (no cross-table joins are authorized without verified relationships)"
                 : String.join("\n", allowedJoins);
 
+        String keyOverlapHints = buildSharedKeyHints(allowlistByTable);
+        String tableReachabilitySummary = buildTableReachabilitySummary(allowlistByTable, relevantFks);
+        String tableGroupingCapabilities = buildTableGroupingCapabilities(allowlistByTable, relevantFks);
+        String factGrainIntersection = buildFactGrainIntersection(allowlistByTable, measureSources);
+        String boundFilterBindings = buildBoundFilterBindings(resolved);
+        String columnOwnersSection = buildColumnOwnersSection(allowlistByTable, resolved, diagConstraints);
+
+        log.debug("SQL prompt join context. connection={}, allowedJoins={}, disconnectedSources={}, hasSharedKeyHints={}",
+                resolved.connectionId(), allowedJoins.size(), disconnectedSources, !keyOverlapHints.isBlank());
+
         String absenceSummary = buildAbsenceSummary(allowlistByTable, resolved);
         for (var binding : java.util.stream.Stream.concat(resolved.dimensions().stream(), resolved.measures().stream()).toList()) {
             if (binding.table() == null || binding.column() == null) continue;
             String key = normalizeTableKey(binding.schema(), binding.table());
-            if (!allowlistByTable.containsKey(key) || !allowlistByTable.get(key).contains(binding.column().toLowerCase(Locale.ROOT)))
+            if (!allowlistByTable.containsKey(key) || !allowlistByTable.get(key).contains(binding.column().toLowerCase(Locale.ROOT))) {
                 throw new IllegalArgumentException("Verified binding absent from SQL context: " + key + "." + binding.column());
+            }
         }
 
         List<String> boundedExamples = ((diagnostic != null && !diagnostic.isBlank()) || examples == null)
@@ -162,7 +219,7 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 : examples.stream().limit(1).toList();
 
         String bucketDirective = temporalContract.requiresTimeBucketing()
-                ? "Honor the requested time-series buckets in SEMANTIC_PLAN."
+                ? "Honor the requested time-series buckets in SEMANTIC_PLAN using DATE_TRUNC('<granularity>', <date_col>) rather than EXTRACT(...)."
                 : "When no time-series bucket is requested, do NOT use DATE_TRUNC, EXTRACT, date_part, strftime, or to_char in GROUP BY or SELECT projections; only use date comparisons in WHERE/CASE when filtering.";
 
         String lookbackDirective = temporalContract.hasLookbackWindows()
@@ -174,16 +231,22 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         String systemPrompt = """
                 Generate exactly one read-only SELECT statement for the supplied database dialect.
                 STRICT SCHEMA LOCK:
-                - Use ONLY tables in ALLOWED_TABLES and columns in ALLOWED_COLUMNS.
-                - Every qualified (alias.col) and unqualified column MUST exist on that exact underlying table or CTE.
-                - Every CTE must explicitly project every join key and output column referenced by outer queries.
-                - Every alias referenced in SELECT/WHERE/GROUP BY/ORDER BY/ON MUST be explicitly declared in that SAME query block.
-                - NEVER write scalar subqueries inside SELECT, WHERE, or BETWEEN predicates; express date windows and lookups via explicit CTEs and JOIN ... ON clauses.
-                - Every cross-table JOIN MUST follow a verified ALLOWED_JOINS relationship. Matching column names alone are NOT evidence of a relationship. If no valid path exists, return UNRESOLVED.
-                - Respect COLUMN_ABSENCE_NOTES: if a table lacks a requested column, aggregate that source at its own valid grain and bridge via a shared key in ALLOWED_JOINS.
-                - Aggregate independent facts in separate CTEs at their compatible grain before joining.
-                - Never compute a ratio with identical numerator and denominator (e.g. x / NULLIF(x, 0)).
-                - Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC_PLAN.
+- Use ONLY tables in ALLOWED_TABLES and columns in ALLOWED_COLUMNS.
+- Every qualified (alias.col) and unqualified column MUST exist on that exact underlying table or CTE.
+- NEVER invent join keys or columns on a table; if a column is not in that table's ALLOWED_COLUMNS list, you CANNOT reference or GROUP BY it from that table.
+- NEVER reference any column or join predicate listed in FORBIDDEN_COLUMNS or FORBIDDEN_JOIN_PREDICATES.
+- JOIN_OWNER_RULE: When a column is listed in FORBIDDEN_COLUMNS on one table, check COLUMN_OWNERS and join an owning table via ALLOWED_JOINS instead of keeping the predicate on the rejected table.
+- Honor BOUND_FILTER_BINDINGS and COLUMN_OWNERS: filter on the exact bound column and join its owning table via ALLOWED_JOINS rather than substituting another table or column; prefer case-insensitive text matching (ILIKE / LOWER) for text literals.
+- NEVER nest aggregate functions (e.g. SUM(SUM(...)) or SUM(x - SUM(...))).
+- Every CTE must explicitly project every join key and output column referenced by outer queries.
+- Every alias referenced in SELECT/WHERE/GROUP BY/ORDER BY/ON MUST be explicitly declared in that SAME query block; outer queries may ONLY qualify columns using declared CTE/table aliases (never sibling CTE source aliases).
+- NEVER write scalar subqueries inside SELECT, WHERE, or BETWEEN predicates; express date windows and lookups via explicit CTEs and JOIN ... ON clauses.
+- Every cross-table JOIN MUST match an edge in ALLOWED_JOINS (in either direction). Do NOT invent direct joins between tables that are not directly connected in ALLOWED_JOINS.
+- Self-healing grain rule: if a requested grouping attribute is only reachable on one fact/dimension subtree and NOT on another fact table's FK path, omit that attribute from the CTE that cannot reach it, aggregate each fact source at its finest compatible grain, and join CTEs only on their shared projected keys.
+- Respect COLUMN_ABSENCE_NOTES and FACT_GRAIN_INTERSECTION: if a table lacks a requested column or join key, aggregate that source at its own valid grain in a CTE and bridge it through a shared key present in FACT_GRAIN_INTERSECTION.
+- Never compute a ratio with identical numerator and denominator (e.g. x / NULLIF(x, 0)).
+- Use APPROVED_COMPILED_EXPRESSIONS verbatim whenever present. For any requested derived metric, ratio, window, or deficit not in APPROVED_COMPILED_EXPRESSIONS, compute it cleanly with standard SQL arithmetic (using NULLIF and CASE WHEN) from ALLOWED_COLUMNS.
+- Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC_PLAN.
                 """ + bucketDirective + "\n"
                 + (lookbackDirective.isBlank() ? "" : lookbackDirective + "\n")
                 + dialectDateRule + "\n"
@@ -191,14 +254,30 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 Every non-aggregated column in a SELECT with GROUP BY must appear in GROUP BY (or use an aggregate/window function).
                 Do NOT use window RANGE BETWEEN INTERVAL frames.
                 For ranked or top-N queries, compute aggregates in one CTE, compute DENSE_RANK() or RANK() OVER (...) in a single ranking CTE, and filter/order in the outer query.
-                Return UNRESOLVED when a required concept, calculation dependency, aggregation grain, or join path cannot be represented with ALLOWED_COLUMNS and ALLOWED_JOINS. Never guess a metric formula or attribution relationship.
+                Return UNRESOLVED only if required base columns are completely absent from ALLOWED_COLUMNS.
                 Return SQL only. No markdown code fences. No trailing semicolon.
                 """;
+
+        String forbiddenColsSection = diagConstraints.forbiddenColumnsFlat().isEmpty()
+                ? ""
+                : "\nFORBIDDEN_COLUMNS:\n" + String.join("\n", diagConstraints.forbiddenColumnsFlat());
+
+        String forbiddenJoinsSection = diagConstraints.forbiddenJoinPredicates().isEmpty()
+                ? ""
+                : "\nFORBIDDEN_JOIN_PREDICATES:\n" + String.join("\n", diagConstraints.forbiddenJoinPredicates());
 
         String userPrompt = "DIALECT: " + schema.dialect()
                 + "\nALLOWED_TABLES: " + String.join(", ", allowlistByTable.keySet())
                 + "\nALLOWED_COLUMNS:\n" + allowlistBlock
                 + "\nALLOWED_JOINS:\n" + joinsSection
+                + forbiddenColsSection
+                + forbiddenJoinsSection
+                + (boundFilterBindings.isBlank() ? "" : "\nBOUND_FILTER_BINDINGS:\n" + boundFilterBindings)
+                + (columnOwnersSection.isBlank() ? "" : "\nCOLUMN_OWNERS:\n" + columnOwnersSection)
+                + (tableReachabilitySummary.isBlank() ? "" : "\nDIRECT_FK_NEIGHBORS:\n" + tableReachabilitySummary)
+                + (tableGroupingCapabilities.isBlank() ? "" : "\nTABLE_GROUPING_CAPABILITIES:\n" + tableGroupingCapabilities)
+                + (factGrainIntersection.isBlank() ? "" : "\nFACT_GRAIN_INTERSECTION:\n" + factGrainIntersection)
+                + (keyOverlapHints.isBlank() ? "" : "\nSHARED_KEY_COLUMNS (informational only; still obey ALLOWED_JOINS):\n" + keyOverlapHints)
                 + (absenceSummary.isBlank() ? "" : "\nCOLUMN_ABSENCE_NOTES:\n" + absenceSummary)
                 + "\nSEMANTIC_PLAN:\n" + semanticPrompt
                 + "\nAPPROVED_COMPILED_EXPRESSIONS (preserve exact formula semantics):\n"
@@ -208,9 +287,10 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 + "\nQUESTION:\n" + question
                 + (diagnostic == null || diagnostic.isBlank() ? "" : "\nREPAIR_CONSTRAINTS:\n" + diagnostic);
 
-        log.info("Sending SQL prompt to LLM. connection={}, fingerprint={}, tables={}/{}, question='{}'",
+        log.info("Sending SQL prompt to LLM. connection={}, fingerprint={}, tables={}/{}, allowedJoins={}, disconnectedSources={}, forbiddenCols={}, forbiddenJoins={}, question='{}'",
                 resolved.connectionId(), resolved.schemaFingerprint(),
-                tablesToInclude.size(), schema.tables().size(), question);
+                tablesToInclude.size(), schema.tables().size(), allowedJoins.size(), disconnectedSources,
+                diagConstraints.forbiddenColumnsFlat().size(), diagConstraints.forbiddenJoinPredicates().size(), question);
 
         String response = chatClient.prompt()
                 .system(systemPrompt)
@@ -231,11 +311,237 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 .trim();
 
         if ("UNRESOLVED".equalsIgnoreCase(cleaned)) {
-            throw new IllegalStateException("SQL candidate generation returned UNRESOLVED");
+            throw new IllegalStateException(
+                    "SQL candidate generation returned UNRESOLVED (allowedJoins="
+                            + allowedJoins.size()
+                            + ", disconnectedSources="
+                            + disconnectedSources
+                            + ", compiledExpressions="
+                            + expressions.sqlByTerm().keySet()
+                            + ")"
+            );
         }
 
         log.info("SQL candidate ready for connection={}, length={}", resolved.connectionId(), cleaned.length());
         return cleaned;
+    }
+
+    private String buildColumnOwnersSection(
+            Map<String, Set<String>> allowlistByTable,
+            ResolvedAnalyticalRequest resolved,
+            DiagnosticConstraints diagConstraints
+    ) {
+        Set<String> targetCols = new LinkedHashSet<>();
+        for (String ref : diagConstraints.forbiddenColumnsFlat()) {
+            String bare = ref.contains(".") ? ref.substring(ref.lastIndexOf('.') + 1) : ref;
+            if (!bare.isBlank()) targetCols.add(bare.toLowerCase(Locale.ROOT));
+        }
+        if (resolved.dimensions() != null) {
+            for (var d : resolved.dimensions()) {
+                if (d.column() != null && !d.column().isBlank()) {
+                    targetCols.add(d.column().toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (targetCols.isEmpty()) {
+            return "";
+        }
+        List<String> lines = new ArrayList<>();
+        for (String col : targetCols) {
+            List<String> owners = new ArrayList<>();
+            for (var entry : allowlistByTable.entrySet()) {
+                if (entry.getValue().contains(col)) {
+                    owners.add(entry.getKey() + "." + col);
+                }
+            }
+            if (!owners.isEmpty()) {
+                lines.add(col + " -> [" + String.join(", ", owners) + "]");
+            }
+        }
+        return String.join("\n", lines);
+    }
+
+    private String buildBoundFilterBindings(ResolvedAnalyticalRequest resolved) {
+        if (resolved.filters() == null || resolved.filters().isEmpty() || resolved.dimensions() == null) {
+            return "";
+        }
+        Map<String, ResolvedAnalyticalRequest.Binding> byTerm = new LinkedHashMap<>();
+        for (var d : resolved.dimensions()) {
+            if (d.businessTerm() != null) {
+                byTerm.put(d.businessTerm().trim().toLowerCase(Locale.ROOT), d);
+            }
+        }
+        List<String> lines = new ArrayList<>();
+        for (var f : resolved.filters()) {
+            if (f.dimensionTerm() == null) continue;
+            ResolvedAnalyticalRequest.Binding b = byTerm.get(f.dimensionTerm().trim().toLowerCase(Locale.ROOT));
+            if (b != null && b.table() != null && b.column() != null) {
+                lines.add(f.dimensionTerm() + " -> " + normalizeTableKey(b.schema(), b.table()) + "." + b.column());
+            }
+        }
+        return String.join("\n", lines);
+    }
+
+    private String buildFactGrainIntersection(
+            Map<String, Set<String>> allowlistByTable,
+            Set<String> measureSources
+    ) {
+        if (measureSources.size() < 2) {
+            return "";
+        }
+        List<Set<String>> perSourceKeys = new ArrayList<>();
+        for (String src : measureSources) {
+            Set<String> keys = new LinkedHashSet<>();
+            for (var entry : allowlistByTable.entrySet()) {
+                String k = entry.getKey();
+                if (k.equals(src) || k.endsWith("." + src)) {
+                    for (String col : entry.getValue()) {
+                        if (col.endsWith("_id")) keys.add(col);
+                    }
+                }
+            }
+            if (!keys.isEmpty()) perSourceKeys.add(keys);
+        }
+        if (perSourceKeys.size() < 2) {
+            return "";
+        }
+        Set<String> intersection = new LinkedHashSet<>(perSourceKeys.get(0));
+        for (int i = 1; i < perSourceKeys.size(); i++) {
+            intersection.retainAll(perSourceKeys.get(i));
+        }
+        return "sources=" + String.join(", ", measureSources)
+                + " common_id_keys=[" + String.join(", ", intersection) + "]";
+    }
+
+    private String buildTableGroupingCapabilities(
+            Map<String, Set<String>> allowlistByTable,
+            List<SchemaSnapshot.ForeignKeyInfo> relevantFks
+    ) {
+        Map<String, Set<String>> directFkTargets = new LinkedHashMap<>();
+        for (String tableKey : allowlistByTable.keySet()) {
+            String shortName = tableKey.contains(".") ? tableKey.substring(tableKey.indexOf('.') + 1) : tableKey;
+            directFkTargets.put(shortName, new LinkedHashSet<>());
+        }
+        for (var fk : relevantFks) {
+            String src = fk.sourceTable().toLowerCase(Locale.ROOT);
+            String tgt = fk.targetTable().toLowerCase(Locale.ROOT);
+            directFkTargets.computeIfAbsent(src, k -> new LinkedHashSet<>()).add(tgt);
+        }
+        List<String> lines = new ArrayList<>();
+        for (var entry : allowlistByTable.entrySet()) {
+            String tableKey = entry.getKey();
+            String shortName = tableKey.contains(".") ? tableKey.substring(tableKey.indexOf('.') + 1) : tableKey;
+            List<String> keyCols = entry.getValue().stream().filter(c -> c.endsWith("_id")).toList();
+            Set<String> targets = directFkTargets.getOrDefault(shortName, Set.of());
+            lines.add(shortName + " has_keys=[" + String.join(", ", keyCols) + "] direct_fk_targets=[" + String.join(", ", targets) + "]");
+        }
+        return String.join("\n", lines);
+    }
+
+    private record DiagnosticConstraints(
+            Set<String> forbiddenColumnsFlat,
+            Set<String> forbiddenJoinPredicates,
+            Map<String, Set<String>> forbiddenColumnsByTable
+    ) {}
+
+    private DiagnosticConstraints extractDiagnosticConstraints(@Nullable String diagnostic) {
+        Set<String> flatCols = new LinkedHashSet<>();
+        Set<String> joins = new LinkedHashSet<>();
+        Map<String, Set<String>> byTable = new LinkedHashMap<>();
+        if (diagnostic == null || diagnostic.isBlank()) {
+            return new DiagnosticConstraints(flatCols, joins, byTable);
+        }
+
+        Matcher colsMatcher = FORBIDDEN_COLS_BLOCK.matcher(diagnostic);
+        while (colsMatcher.find()) {
+            for (String item : colsMatcher.group(1).split(",")) {
+                String trimmed = item.trim().toLowerCase(Locale.ROOT);
+                if (!trimmed.isEmpty()) {
+                    flatCols.add(trimmed);
+                    int dot = trimmed.lastIndexOf('.');
+                    if (dot > 0) {
+                        String tbl = trimmed.substring(0, dot);
+                        String col = trimmed.substring(dot + 1);
+                        byTable.computeIfAbsent(tbl, k -> new LinkedHashSet<>()).add(col);
+                    }
+                }
+            }
+        }
+
+        Matcher unkMatcher = UNKNOWN_COL_REF.matcher(diagnostic);
+        while (unkMatcher.find()) {
+            String col = unkMatcher.group(1).trim().toLowerCase(Locale.ROOT);
+            String tbl = unkMatcher.group(2).trim().toLowerCase(Locale.ROOT);
+            int dot = tbl.lastIndexOf('.');
+            String shortTbl = dot >= 0 ? tbl.substring(dot + 1) : tbl;
+            flatCols.add(shortTbl + "." + col);
+            byTable.computeIfAbsent(shortTbl, k -> new LinkedHashSet<>()).add(col);
+        }
+
+        Matcher joinsMatcher = FORBIDDEN_JOINS_BLOCK.matcher(diagnostic);
+        while (joinsMatcher.find()) {
+            for (String pred : joinsMatcher.group(1).split("\\|")) {
+                String trimmed = pred.trim();
+                if (!trimmed.isEmpty()) {
+                    joins.add(trimmed);
+                }
+            }
+        }
+        return new DiagnosticConstraints(flatCols, joins, byTable);
+    }
+
+    private String buildTableReachabilitySummary(
+            Map<String, Set<String>> allowlistByTable,
+            List<SchemaSnapshot.ForeignKeyInfo> relevantFks
+    ) {
+        Map<String, Set<String>> neighbors = new LinkedHashMap<>();
+        for (String tableKey : allowlistByTable.keySet()) {
+            String shortName = tableKey.contains(".") ? tableKey.substring(tableKey.indexOf('.') + 1) : tableKey;
+            neighbors.put(shortName, new LinkedHashSet<>());
+        }
+        for (var fk : relevantFks) {
+            String src = fk.sourceTable().toLowerCase(Locale.ROOT);
+            String tgt = fk.targetTable().toLowerCase(Locale.ROOT);
+            neighbors.computeIfAbsent(src, k -> new LinkedHashSet<>()).add(tgt);
+            neighbors.computeIfAbsent(tgt, k -> new LinkedHashSet<>()).add(src);
+        }
+        return neighbors.entrySet().stream()
+                .filter(e -> !e.getValue().isEmpty())
+                .map(e -> e.getKey() + " <-> [" + String.join(", ", e.getValue()) + "]")
+                .collect(Collectors.joining("\n"));
+    }
+
+    private String buildSharedKeyHints(Map<String, Set<String>> allowlistByTable) {
+        Map<String, List<String>> tablesByKeyCol = new LinkedHashMap<>();
+        for (var entry : allowlistByTable.entrySet()) {
+            String table = entry.getKey();
+            for (String col : entry.getValue()) {
+                if (col.endsWith("_id")) {
+                    tablesByKeyCol.computeIfAbsent(col, k -> new ArrayList<>()).add(table);
+                }
+            }
+        }
+        List<String> hints = new ArrayList<>();
+        for (var entry : tablesByKeyCol.entrySet()) {
+            List<String> tables = entry.getValue();
+            if (tables.size() >= 2) {
+                hints.add(entry.getKey() + " shared by " + String.join(", ", tables));
+            }
+        }
+        return String.join("\n", hints);
+    }
+
+    private boolean hasColumnsInAllowlist(Map<String, Set<String>> allowlistByTable, String tableName) {
+        String lower = tableName.toLowerCase(Locale.ROOT);
+        for (var entry : allowlistByTable.entrySet()) {
+            String key = entry.getKey();
+            if ((key.equals(lower) || key.endsWith("." + lower))
+                    && entry.getValue() != null
+                    && !entry.getValue().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String buildAbsenceSummary(Map<String, Set<String>> allowlistByTable, ResolvedAnalyticalRequest resolved) {
@@ -248,7 +554,7 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         }
         if (requestedCols.isEmpty()) return "";
 
-        List<String> lines = new java.util.ArrayList<>();
+        List<String> lines = new ArrayList<>();
         for (var entry : allowlistByTable.entrySet()) {
             Set<String> cols = entry.getValue();
             List<String> missing = requestedCols.stream().filter(c -> !cols.contains(c)).toList();

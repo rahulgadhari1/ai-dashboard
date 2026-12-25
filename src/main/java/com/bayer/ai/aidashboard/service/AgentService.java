@@ -13,13 +13,19 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class AgentService {
+    private static final long DISCOVERY_CACHE_TTL_SEC = 120L;
+
+    private record DiscoveryCacheEntry(List<DiscoveryResult> results, long expiresAtSec) {}
+
     private final QueryIntentService queryIntentService;
     private final SourceDiscoveryService sourceDiscoveryService;
     private final SqlAgentService sqlAgentService;
@@ -35,6 +41,8 @@ public class AgentService {
     private final DashboardDataAssembler dataAssembler;
     private final SqlLearningRepository sqlLearningRepository;
 
+    private final Map<String, DiscoveryCacheEntry> discoveryCache = new ConcurrentHashMap<>();
+
     public DashboardResponse analyze(String prompt) {
         long startNs = System.nanoTime();
         try {
@@ -43,7 +51,7 @@ public class AgentService {
             }
             QueryIntent intent = queryIntentService.detect(prompt);
             long discStart = System.nanoTime();
-            List<DiscoveryResult> sources = sourceDiscoveryService.discover(prompt);
+            List<DiscoveryResult> sources = discoverCached(prompt);
             long discMs = elapsedMs(discStart);
 
             if (sourceDiscoveryService.isExplicitFileRequest(prompt)) {
@@ -76,6 +84,18 @@ public class AgentService {
             String detail = sqlState == null ? baseDetail : "[SQLSTATE=" + sqlState + "] " + baseDetail;
             return message(prompt, detail, "ERROR");
         }
+    }
+
+    private List<DiscoveryResult> discoverCached(String prompt) {
+        String key = prompt.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+        long now = Instant.now().getEpochSecond();
+        DiscoveryCacheEntry entry = discoveryCache.get(key);
+        if (entry != null && now < entry.expiresAtSec()) {
+            return entry.results();
+        }
+        List<DiscoveryResult> discovered = sourceDiscoveryService.discover(prompt);
+        discoveryCache.put(key, new DiscoveryCacheEntry(discovered, now + DISCOVERY_CACHE_TTL_SEC));
+        return discovered;
     }
 
     private DashboardResponse database(String prompt, QueryIntent intent) {

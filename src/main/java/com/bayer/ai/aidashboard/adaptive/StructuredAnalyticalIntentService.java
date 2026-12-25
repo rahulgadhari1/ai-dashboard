@@ -125,14 +125,14 @@ public class StructuredAnalyticalIntentService {
                             }
 
                             Rules:
-                            - Return all five keys. Use empty arrays when absent.
-                            - Do not invent filters, rankings, dates, or sorting.
-                            - Use exact terms from the approved lists above when available.
-                            - For "top N <entity> by <measure>", put <entity> in aggregationGrain and leave partitionTerms EMPTY ([]).
-                            - Only add timeRequirements when the question asks for a time-series breakdown or explicit date range.
-                            - Rolling/lookback windows (e.g. "last 30 days", "under 90 days") do NOT require time bucketing.
-                            - Always use "ASC" or "DESC" for direction fields (never null).
-                            - Return JSON only, no Markdown.
+- Return all five keys. Use empty arrays when absent.
+- Do not invent filters, rankings, dates, or sorting.
+- Use exact terms from the approved lists above when available.
+- For "top N <entity> by <measure>", put <entity> in aggregationGrain and leave partitionTerms EMPTY ([]).
+- Only add timeRequirements when the question asks for a time-series breakdown or explicit date range.
+- Rolling/lookback windows (e.g. "last 30 days", "under 90 days") do NOT require time bucketing.
+- Always use "ASC" or "DESC" for direction fields (never null).
+- Return JSON only, no Markdown.
                             """.formatted(
                             knownDimensionTerms.isEmpty() ? "(none provided)" : String.join(", ", knownDimensionTerms),
                             knownMeasureTerms.isEmpty() ? "(none provided)" : String.join(", ", knownMeasureTerms)
@@ -442,8 +442,10 @@ public class StructuredAnalyticalIntentService {
                         .filter(def -> singularTokens(normalize(def.term())).containsAll(candidateTokens)
                                 || singularTokens(normalize(def.column())).containsAll(candidateTokens))
                         .toList();
-                if (matchingDefs.size() == 1) {
-                    var chosen = matchingDefs.get(0);
+                if (!matchingDefs.isEmpty()) {
+                    var chosen = matchingDefs.stream()
+                            .max(Comparator.comparingInt(def -> scoreDefinition(def, candidateTokens)))
+                            .orElse(matchingDefs.get(0));
                     return new ResolvedAnalyticalRequest.Binding(
                             chosen.term(), chosen.schema(), chosen.table(), chosen.column(),
                             "VARCHAR", "DIMENSION", chosen.aggregation()
@@ -503,6 +505,16 @@ public class StructuredAnalyticalIntentService {
             );
         }
         return null;
+    }
+
+    private int scoreDefinition(SemanticDefinitionRepository.Definition def, Set<String> candidateTokens) {
+        int score = 0;
+        Set<String> termTokens = singularTokens(normalize(def.term()));
+        Set<String> colTokens = singularTokens(normalize(def.column()));
+        score += (int) candidateTokens.stream().filter(termTokens::contains).count() * 4;
+        score += (int) candidateTokens.stream().filter(colTokens::contains).count() * 4;
+        if (termTokens.equals(candidateTokens) || colTokens.equals(candidateTokens)) score += 6;
+        return score;
     }
 
     private Set<String> collectReachableTables(
@@ -632,7 +644,8 @@ public class StructuredAnalyticalIntentService {
     }
 
     private String normalize(String value) {
-        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim();
+        if (value == null) return "";
+        return value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim();
     }
 
     private String optionalText(JsonNode node, String key) {

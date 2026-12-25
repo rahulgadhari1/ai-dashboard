@@ -12,12 +12,17 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -29,6 +34,14 @@ public class AdaptiveSqlOrchestrator {
 
     private static final Pattern MISSING_COL_PATTERN = Pattern.compile(
             "(?i)(?:column\\s+\"?([a-z0-9_.]+)\"?\\s+does not exist|unknown(?:\\s+unqualified)?\\s+column(?:\\s+reference)?\\s+'?([a-z0-9_.]+)'?)"
+    );
+
+    private static final Pattern TABLE_IN_COL_ERR_PATTERN = Pattern.compile(
+            "(?i)unknown column reference\\s+([a-z0-9_]+)\\.([a-z0-9_]+)\\s*\\(table\\s+([a-z0-9_]+)\\)"
+    );
+
+    private static final Pattern UNVERIFIED_JOIN_PATTERN = Pattern.compile(
+            "(?i)unverified join predicate:\\s*([^;\\n]+)"
     );
 
     private static final Pattern PG_HINT_PATTERN = Pattern.compile(
@@ -76,10 +89,18 @@ public class AdaptiveSqlOrchestrator {
                     + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
     );
 
-    private static final int MAX_DIAGNOSTIC_CHARS = 1800;
+    private static final int MAX_DIAGNOSTIC_CHARS = 2800;
+    private static final long REQ_CACHE_TTL_SEC = 180L;
+
+    private record CachedRequirements(AnalyticalRequirementExtractionService.Requirements req, long expiresAtSec) {}
+
+    private final Map<String, CachedRequirements> requirementsCache = new ConcurrentHashMap<>();
 
     @Value("${dashboard.adaptive.max-attempts:2}")
     private int maxAttempts = 2;
+
+    @Value("${dashboard.adaptive.require-all-calculation-expressions:false}")
+    private boolean requireAllCalculationExpressions = false;
 
     @Autowired(required = false)
     private GenericExpressionResolutionService expressionResolver;
@@ -152,9 +173,11 @@ public class AdaptiveSqlOrchestrator {
         );
 
         if (resolved.needsClarification()) {
-            throw new IllegalArgumentException("Analytical request requires approved semantic definitions. "
-                    + "Any newly proposed expressions remain PENDING and cannot be executed. "
-                    + resolved.clarificationQuestion());
+            throw new com.bayer.ai.aidashboard.Exception.AnalyticalClarificationException(
+                    "Analytical request requires approved semantic definitions. "
+                            + "Any newly proposed expressions remain PENDING and cannot be executed. "
+                            + resolved.clarificationQuestion()
+            );
         }
 
         CompiledExpressionPlan expressionPlan = compileApprovedExpressions(resolved, snapshot);
@@ -204,6 +227,7 @@ public class AdaptiveSqlOrchestrator {
         String lastFailure = "No candidate generated";
         String lastFailureStageOrType = null;
         Set<String> seenHashes = new HashSet<>();
+        boolean duplicateEscalated = false;
 
         log.info(
                 "Adaptive SQL generation started. connection={}, fingerprint={}, "
@@ -228,12 +252,39 @@ public class AdaptiveSqlOrchestrator {
             log.info("Adaptive SQL generation attempt {}/{}", attempt, effectiveMaxAttempts);
 
             List attemptExamples = attempt == 1 ? examples : List.of();
+            String attemptDiagnostic = attempt == 1
+                    ? diagnostic
+                    : diagnostic + "\nRETRY_NONCE: attempt=" + attempt
+                    + " (drop unverified join predicates, omit forbidden columns from SELECT/GROUP BY/JOIN/WHERE, and join the owning table from COLUMN_OWNERS via ALLOWED_JOINS)";
 
-            String sql = generator instanceof SpringAiSqlCandidateGenerator springGenerator
-                    ? springGenerator.generateResolved(question, snapshot, resolved, requirements,
-                            attemptExamples, diagnostic, expressionPlan)
-                    : generator.generateResolved(question, snapshot, resolved, requirements,
-                            attemptExamples, diagnostic);
+            String sql;
+            try {
+                sql = generator instanceof SpringAiSqlCandidateGenerator springGenerator
+                        ? springGenerator.generateResolved(question, snapshot, resolved, requirements,
+                        attemptExamples, attemptDiagnostic, expressionPlan)
+                        : generator.generateResolved(question, snapshot, resolved, requirements,
+                        attemptExamples, attemptDiagnostic);
+            } catch (IllegalStateException unresolvedEx) {
+                if (unresolvedEx.getMessage() != null && unresolvedEx.getMessage().contains("returned UNRESOLVED")) {
+                    String currentFailure = dedupeFailureMessage("Generator abstained with UNRESOLVED: " + unresolvedEx.getMessage());
+                    String categorySignature = "UNRESOLVED:" + normalizeFailureCategory(unresolvedEx.getMessage());
+                    lastFailure = currentFailure;
+                    recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question,
+                            "UNRESOLVED", "FAILED", "UNRESOLVED", currentFailure);
+                    if (attempt > 1 && categorySignature.equals(lastFailureStageOrType)) {
+                        log.warn("Abstention repeated across attempts; aborting. attempt={}", attempt);
+                        break;
+                    }
+                    lastFailureStageOrType = categorySignature;
+                    diagnostic = buildRepairDiagnostic(snapshot, "", currentFailure)
+                            + "\nABSTENTION_FIX: Bridge disconnected sources via shared *_id keys in explicit CTEs, "
+                            + "or aggregate each bound fact source at its compatible grain using only ALLOWED_COLUMNS.";
+                    log.warn("SQL generator returned UNRESOLVED on attempt {}/{}; retrying with diagnostic",
+                            attempt, effectiveMaxAttempts);
+                    continue;
+                }
+                throw unresolvedEx;
+            }
 
             String normalizedSql = normalizeSqlCandidate(sql);
             String canonicalKey = canonicalSqlKey(normalizedSql);
@@ -243,6 +294,18 @@ public class AdaptiveSqlOrchestrator {
                     attempt, normalizedSql.length(), candidateHash);
 
             if (!seenHashes.add(candidateHash)) {
+                if (!duplicateEscalated && attempt < effectiveMaxAttempts) {
+                    duplicateEscalated = true;
+                    diagnostic = buildRepairDiagnostic(snapshot, "", lastFailure)
+                            + "\nDUPLICATE_REWRITE_MODE: Candidate sha256=" + candidateHash
+                            + " repeated an invalidated CTE/join plan. Remove unverified JOIN clauses and "
+                            + "forbidden predicates; join the owning table from COLUMN_OWNERS via ALLOWED_JOINS."
+                            + "\nPREVIOUS_INVALID_SQL (do not repeat):\n"
+                            + normalizedSql.substring(0, Math.min(normalizedSql.length(), 4000));
+                    log.warn("Repeated SQL candidate detected; escalating rewrite once. attempt={}, sha256={}, previousFailure={}",
+                            attempt, candidateHash, lastFailure);
+                    continue;
+                }
                 log.warn("Repeated SQL candidate detected; aborting retry loop. attempt={}, sha256={}, previousFailure={}",
                         attempt, candidateHash, lastFailure);
                 break;
@@ -266,7 +329,7 @@ public class AdaptiveSqlOrchestrator {
                         .map(this::formatPipelineIssue)
                         .collect(Collectors.joining("; "));
                 String categorySignature = "GUARD:" + guardIssues.get(0).code().name();
-                lastFailure = "SQL guard failed: " + issueSummary;
+                lastFailure = dedupeFailureMessage("SQL guard failed: " + issueSummary);
                 recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question,
                         normalizedSql, "FAILED", guardIssues.get(0).code().name(), lastFailure);
 
@@ -276,7 +339,7 @@ public class AdaptiveSqlOrchestrator {
                     break;
                 }
                 lastFailureStageOrType = categorySignature;
-                diagnostic = buildRepairDiagnostic(snapshot, schemaLessons, lastFailure);
+                diagnostic = buildRepairDiagnostic(snapshot, "", lastFailure);
                 continue;
             }
 
@@ -288,7 +351,6 @@ public class AdaptiveSqlOrchestrator {
                         elapsedMs(startNs), attempt, candidateHash);
 
                 recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedSql, "PLANNED", null, null);
-                // Approval requires independent semantic verification.
                 return validatedSql;
 
             } catch (RuntimeException primaryEx) {
@@ -305,7 +367,6 @@ public class AdaptiveSqlOrchestrator {
                                     elapsedMs(startNs), attempt);
 
                             recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedWrapped, "PLANNED", null, null);
-                            // Approval requires independent semantic verification.
                             return validatedWrapped;
                         } catch (RuntimeException wrapEx) {
                             log.warn("Deterministic DENSE_RANK CTE wrap failed validation/planning: {}", wrapEx.getMessage());
@@ -313,7 +374,7 @@ public class AdaptiveSqlOrchestrator {
                     }
                 }
 
-                String currentFailure = "SQL validation failed: " + primaryEx.getMessage();
+                String currentFailure = dedupeFailureMessage("SQL validation failed: " + primaryEx.getMessage());
                 String categorySignature = primaryEx.getClass().getName() + ":" + normalizeFailureCategory(primaryEx.getMessage());
                 if (attempt > 1 && categorySignature.equals(lastFailureStageOrType)) {
                     log.warn("Repair stalled on identical validation category; aborting. attempt={}", attempt);
@@ -322,12 +383,12 @@ public class AdaptiveSqlOrchestrator {
                 }
                 lastFailureStageOrType = categorySignature;
                 lastFailure = currentFailure;
-                diagnostic = buildRepairDiagnostic(snapshot, schemaLessons, currentFailure)
+                diagnostic = buildRepairDiagnostic(snapshot, "", currentFailure)
                         + "\nPREVIOUS_INVALID_SQL (rewrite, do not repeat):\n"
-                        + normalizedSql.substring(0, Math.min(normalizedSql.length(), 5000));
+                        + normalizedSql.substring(0, Math.min(normalizedSql.length(), 4000));
 
                 log.warn("SQL validation failed. attempt={}, sha256={}, type={}, reason={} | sql={}",
-                        attempt, candidateHash, primaryEx.getClass().getSimpleName(), primaryEx.getMessage(), normalizedSql);
+                        attempt, candidateHash, primaryEx.getClass().getSimpleName(), currentFailure, normalizedSql);
                 recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, normalizedSql, "FAILED", null, currentFailure);
             }
         }
@@ -339,28 +400,129 @@ public class AdaptiveSqlOrchestrator {
 
     private CompiledExpressionPlan compileApprovedExpressions(ResolvedAnalyticalRequest request,
                                                               SchemaSnapshot snapshot) {
-        if (expressionResolver == null || expressionCompiler == null || requirementExtractor == null)
+        if (expressionResolver == null || expressionCompiler == null || requirementExtractor == null) {
             return CompiledExpressionPlan.empty(request);
-        List<String> catalog = new java.util.ArrayList<>();
+        }
+        List<String> catalog = new ArrayList<>();
         for (var b : request.measures()) catalog.add(b.businessTerm());
         for (var c : request.calculations()) catalog.add(c.businessTerm());
-        var requirements = requirementExtractor.extract(request.originalQuestion(), catalog);
-        Set<String> required = new LinkedHashSet<>(requirements.calculations());
-        for (String measure : requirements.measures()) {
-            boolean bound = request.measures().stream().anyMatch(b -> b.businessTerm().equalsIgnoreCase(measure));
-            if (!bound) required.add(measure);
+
+        AnalyticalRequirementExtractionService.Requirements requirements = extractRequirementsCached(request, catalog);
+
+        Set<String> boundMeasureKeys = request.measures().stream()
+                .map(b -> b.businessTerm() == null ? "" : b.businessTerm().trim().toLowerCase(Locale.ROOT))
+                .collect(Collectors.toSet());
+
+        Set<String> requiredCalculations = new LinkedHashSet<>();
+        for (String calc : requirements.calculations()) {
+            String clean = AnalyticalRequirementExtractionService.sanitizeConceptTerm(calc);
+            if (!clean.isBlank()) requiredCalculations.add(clean);
         }
-        if (required.isEmpty()) return CompiledExpressionPlan.empty(request);
-        var resolution = expressionResolver.resolve(request.connectionId(), request.schemaFingerprint(),
-                required, request.measures());
-        resolution.requireComplete();
-        java.util.Map<String, ResolvedAnalyticalRequest.Binding> bindings = new java.util.LinkedHashMap<>();
-        for (var binding : request.measures()) bindings.put(binding.businessTerm(), binding);
-        java.util.Map<String, String> compiled = new java.util.LinkedHashMap<>();
+
+        Set<String> candidateExpressions = new LinkedHashSet<>(requiredCalculations);
+        for (String measure : requirements.measures()) {
+            String clean = AnalyticalRequirementExtractionService.sanitizeConceptTerm(measure);
+            if (!clean.isBlank() && !boundMeasureKeys.contains(clean.toLowerCase(Locale.ROOT))) {
+                candidateExpressions.add(clean);
+            }
+        }
+        if (candidateExpressions.isEmpty()) {
+            return CompiledExpressionPlan.empty(request);
+        }
+
+        var resolution = expressionResolver.resolve(
+                request.connectionId(), request.schemaFingerprint(), candidateExpressions, request.measures(), request.measures()
+        );
+
+        List<String> missingCalcExprs = resolution.unresolved().stream()
+                .filter(msg -> matchesAnyTerm(msg, requiredCalculations))
+                .toList();
+
+        if (!missingCalcExprs.isEmpty()) {
+            if (requireAllCalculationExpressions) {
+                throw new IllegalArgumentException("Unresolved calculation expressions: " + missingCalcExprs);
+            }
+            log.warn("Proceeding without AST expression definitions for calculation terms: {}", missingCalcExprs);
+        }
+
+        Map<String, ResolvedAnalyticalRequest.Binding> bindings = new LinkedHashMap<>();
+        for (var binding : request.measures()) {
+            bindings.put(binding.businessTerm(), binding);
+        }
+        Map<String, String> compiled = new LinkedHashMap<>();
         for (var entry : resolution.resolved().entrySet()) {
-            compiled.put(entry.getKey(), expressionCompiler.compile(entry.getValue(), bindings, java.util.Map.of()));
+            try {
+                compiled.put(entry.getKey(), expressionCompiler.compile(entry.getValue(), bindings, Map.of()));
+            } catch (RuntimeException compileEx) {
+                log.warn("Skipping uncompilable expression '{}': {}", entry.getKey(), compileEx.getMessage());
+            }
         }
         return new CompiledExpressionPlan(request.connectionId(), snapshot.fingerprint(), compiled);
+    }
+
+    private AnalyticalRequirementExtractionService.Requirements extractRequirementsCached(
+            ResolvedAnalyticalRequest request,
+            List<String> catalog
+    ) {
+        String key = sha256(
+                safeLower(request.connectionId()) + "|"
+                        + safeLower(request.schemaFingerprint()) + "|"
+                        + normalizeQuestion(request.originalQuestion())
+        );
+        long now = Instant.now().getEpochSecond();
+        CachedRequirements cached = requirementsCache.get(key);
+        if (cached != null && now < cached.expiresAtSec()) {
+            return cached.req();
+        }
+        AnalyticalRequirementExtractionService.Requirements req;
+        try {
+            req = requirementExtractor.extract(request.originalQuestion(), catalog);
+        } catch (RuntimeException ex) {
+            log.warn("Requirement extraction failed during expression compilation; falling back to bound measures/calculations: {}",
+                    ex.getMessage());
+            req = AnalyticalRequirementExtractionService.Requirements.empty();
+        }
+        requirementsCache.put(key, new CachedRequirements(req, now + REQ_CACHE_TTL_SEC));
+        return req;
+    }
+
+    private String dedupeFailureMessage(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        String[] parts = raw.split("\\s*;\\s*");
+        Set<String> unique = new LinkedHashSet<>();
+        for (String p : parts) {
+            String trimmed = p.trim();
+            if (!trimmed.isEmpty()) unique.add(trimmed);
+        }
+        return String.join("; ", unique);
+    }
+
+    private String normalizeQuestion(String q) {
+        return q == null ? "" : q.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+    }
+
+    private String safeLower(String s) {
+        return s == null ? "" : s.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private boolean matchesAnyTerm(String diagnosticMsg, Set<String> terms) {
+        if (diagnosticMsg == null || terms == null || terms.isEmpty()) {
+            return false;
+        }
+        String lowerMsg = diagnosticMsg.trim().toLowerCase(Locale.ROOT);
+        for (String term : terms) {
+            String lowerTerm = term.trim().toLowerCase(Locale.ROOT);
+            if (lowerTerm.isEmpty()) {
+                continue;
+            }
+            if (lowerMsg.equals(lowerTerm)
+                    || lowerMsg.startsWith(lowerTerm + " ")
+                    || lowerMsg.startsWith(lowerTerm + "(")
+                    || lowerMsg.startsWith(lowerTerm + ":")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String formatPipelineIssue(SqlPipelineIssue issue) {
@@ -501,6 +663,7 @@ public class AdaptiveSqlOrchestrator {
     private String normalizeFailureCategory(String message) {
         if (message == null) return "";
         String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("nested aggregate")) return "nested_aggregate";
         if (lower.contains("time bucketing")) return "time_bucketing";
         if (lower.contains("rank or dense_rank")) return "missing_rank_fn";
         if (lower.contains("fact-to-fact") || lower.contains("multiplication")) return "fact_multiplication";
@@ -508,7 +671,19 @@ public class AdaptiveSqlOrchestrator {
             return "date_interval_type_mismatch";
         }
         if (lower.contains("scalar subquery in comparison/between")) return "scalar_subquery_predicate";
-        if (lower.contains("unverified join predicate")) return "invalid_join_predicate";
+
+        Set<String> targets = new LinkedHashSet<>();
+        Matcher tblErr = TABLE_IN_COL_ERR_PATTERN.matcher(message);
+        while (tblErr.find()) {
+            targets.add(tblErr.group(3).toLowerCase(Locale.ROOT) + "." + tblErr.group(2).toLowerCase(Locale.ROOT));
+        }
+        Matcher joinErr = UNVERIFIED_JOIN_PATTERN.matcher(message);
+        while (joinErr.find()) {
+            targets.add("join:" + joinErr.group(1).replaceAll("\\s+", "").toLowerCase(Locale.ROOT));
+        }
+        if (!targets.isEmpty()) {
+            return "schema_binding:" + String.join("|", targets);
+        }
 
         Matcher subqMatcher = CORRELATED_SUBQ_PATTERN.matcher(message);
         if (subqMatcher.find()) {
@@ -542,8 +717,54 @@ public class AdaptiveSqlOrchestrator {
 
     private String buildRepairDiagnostic(SchemaSnapshot snapshot, String schemaLessons, String currentFailure) {
         StringBuilder sb = new StringBuilder();
-        String safeFailure = currentFailure == null ? "" : currentFailure;
+        String safeFailure = dedupeFailureMessage(currentFailure == null ? "" : currentFailure);
         String lower = safeFailure.toLowerCase(Locale.ROOT);
+
+        Set<String> forbiddenCols = new LinkedHashSet<>();
+        Matcher tblErrMatcher = TABLE_IN_COL_ERR_PATTERN.matcher(safeFailure);
+        while (tblErrMatcher.find()) {
+            String tbl = tblErrMatcher.group(3).toLowerCase(Locale.ROOT);
+            String col = tblErrMatcher.group(2).toLowerCase(Locale.ROOT);
+            forbiddenCols.add(tbl + "." + col);
+        }
+        Matcher badColMatcher = MISSING_COL_PATTERN.matcher(safeFailure);
+        while (badColMatcher.find()) {
+            String badRef = firstNonNullGroup(badColMatcher, 1, 2);
+            if (badRef != null) {
+                forbiddenCols.add(badRef.toLowerCase(Locale.ROOT));
+            }
+        }
+        if (!forbiddenCols.isEmpty()) {
+            sb.append("FORBIDDEN_COLUMNS: ").append(String.join(", ", forbiddenCols)).append(". ");
+            if (snapshot != null && snapshot.tables() != null) {
+                List<String> provenanceHints = new ArrayList<>();
+                for (String badRef : forbiddenCols) {
+                    String bareCol = badRef.contains(".") ? badRef.substring(badRef.lastIndexOf('.') + 1) : badRef;
+                    List<String> owners = snapshot.tables().stream()
+                            .filter(t -> t.name() != null && t.columns() != null && t.columns().stream()
+                                    .anyMatch(c -> c.name() != null && c.name().equalsIgnoreCase(bareCol)))
+                            .map(t -> t.name().toLowerCase(Locale.ROOT))
+                            .distinct()
+                            .toList();
+                    if (!owners.isEmpty()) {
+                        provenanceHints.add(bareCol + " only exists in [" + String.join(", ", owners) + "]");
+                    }
+                }
+                if (!provenanceHints.isEmpty()) {
+                    sb.append("COLUMN_PROVENANCE: ").append(String.join("; ", provenanceHints)).append(". ");
+                    sb.append("SCHEMA_BINDING_REPAIR: Remove every forbidden table.column predicate; join one of the owning tables in COLUMN_PROVENANCE via ALLOWED_JOINS, or omit the predicate if no FK path exists. ");
+                }
+            }
+        }
+
+        Set<String> forbiddenJoins = new LinkedHashSet<>();
+        Matcher joinErrMatcher = UNVERIFIED_JOIN_PATTERN.matcher(safeFailure);
+        while (joinErrMatcher.find()) {
+            forbiddenJoins.add(joinErrMatcher.group(1).trim());
+        }
+        if (!forbiddenJoins.isEmpty()) {
+            sb.append("FORBIDDEN_JOIN_PREDICATES: ").append(String.join(" | ", forbiddenJoins)).append(". ");
+        }
 
         if (lower.contains("scalar subquery in comparison/between")) {
             sb.append("FORBIDDEN_SCALAR_SUBQUERY: Never use (SELECT ...) inside =, <, >, or BETWEEN; use explicit CTE joins. ");
@@ -565,7 +786,7 @@ public class AdaptiveSqlOrchestrator {
         if (cteRefMatcher.find()) {
             sb.append("FORBIDDEN_CORRELATION: Do not reference '").append(cteRefMatcher.group(1))
                     .append("' inside CTE '").append(cteRefMatcher.group(2))
-                    .append("'. Move date/range filtering to the outer query or join the CTE explicitly. ");
+                    .append("'. Never borrow aliases from another CTE or sibling table; omit unreachable grouping keys from that CTE and join CTEs only on their shared projected aliases. ");
         }
 
         Matcher aliasMatcher = UNDECLARED_ALIAS_PATTERN.matcher(safeFailure);
@@ -573,15 +794,7 @@ public class AdaptiveSqlOrchestrator {
             String badAlias = firstNonNullGroup(aliasMatcher, 1, 2);
             if (badAlias != null) {
                 sb.append("FORBIDDEN_ALIAS: ").append(badAlias)
-                        .append(" is not declared in FROM/JOIN. Use the exact alias declared in the FROM/JOIN clause. ");
-            }
-        }
-
-        Matcher badColMatcher = MISSING_COL_PATTERN.matcher(safeFailure);
-        if (badColMatcher.find()) {
-            String badRef = firstNonNullGroup(badColMatcher, 1, 2);
-            if (badRef != null) {
-                sb.append("FORBIDDEN_REF: ").append(badRef).append(" does not exist. ");
+                        .append(" is not declared in FROM/JOIN. Use only declared CTE aliases in outer SELECT/JOIN/ORDER BY. ");
             }
         }
 
@@ -590,9 +803,19 @@ public class AdaptiveSqlOrchestrator {
             sb.append("DB_HINT: ").append(hintMatcher.group(1).trim()).append(". ");
         }
 
+        Set<String> targetTables = new LinkedHashSet<>();
+        Matcher tblErr = TABLE_IN_COL_ERR_PATTERN.matcher(safeFailure);
+        while (tblErr.find()) {
+            targetTables.add(tblErr.group(3).toLowerCase(Locale.ROOT));
+        }
         Matcher tableHintMatcher = TABLE_HINT_PATTERN.matcher(safeFailure);
-        String targetTable = tableHintMatcher.find() ? tableHintMatcher.group(1).toLowerCase(Locale.ROOT) : null;
+        while (tableHintMatcher.find()) {
+            targetTables.add(tableHintMatcher.group(1).toLowerCase(Locale.ROOT));
+        }
 
+        if (lower.contains("nested aggregate")) {
+            sb.append("MANDATORY FIX: Never nest aggregate functions (e.g. SUM(... SUM(...))); compute inner aggregates in a CTE first. ");
+        }
         if (lower.contains("time bucketing")) {
             sb.append("MANDATORY FIX: Remove DATE_TRUNC/EXTRACT from GROUP BY and SELECT projections; keep date predicates only in WHERE/CASE. ");
         }
@@ -603,17 +826,17 @@ public class AdaptiveSqlOrchestrator {
             sb.append("MANDATORY FIX: Pre-aggregate each fact source in separate CTEs before joining; avoid correlated subqueries in WHERE. ");
         }
         if (lower.contains("unverified join predicate")) {
-            sb.append("MANDATORY FIX: Join only via ALLOWED_JOINS (or matching *_id keys when NONE). ");
+            sb.append("MANDATORY FIX: Use ONLY exact ALLOWED_JOINS edges. Do not join fact tables directly; aggregate each fact CTE at its own valid grain and join CTEs on their shared dimension keys. ");
         }
         if (lower.contains("missing grouping concept")) {
             sb.append("MANDATORY FIX: Include every requested grouping concept (or its *_id / *_name column) in CTE GROUP BY and final SELECT. ");
         }
         if (lower.contains("does not exist") || lower.contains("planning failed") || lower.contains("unknown column")) {
-            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. If a fact source lacks a requested dimension, aggregate that source at its own valid grain and bridge via ALLOWED_JOINS. ");
+            sb.append("MANDATORY FIX: Use ONLY exact table.column pairs from ALLOWED_COLUMNS. Never GROUP BY or SELECT a column on a table that lacks it; aggregate that source at its own valid grain. ");
             if (snapshot != null && snapshot.tables() != null) {
                 String compactCols = snapshot.tables().stream()
-                        .filter(t -> targetTable == null || (t.name() != null && t.name().equalsIgnoreCase(targetTable)))
-                        .limit(targetTable == null ? 10 : 1)
+                        .filter(t -> targetTables.isEmpty() || (t.name() != null && targetTables.contains(t.name().toLowerCase(Locale.ROOT))))
+                        .limit(targetTables.isEmpty() ? 10 : targetTables.size())
                         .map(t -> t.name() + "(" + (t.columns() == null ? "" : t.columns().stream()
                                 .map(SchemaSnapshot.ColumnInfo::name)
                                 .collect(Collectors.joining(","))) + ")")
@@ -648,14 +871,6 @@ public class AdaptiveSqlOrchestrator {
                 .replaceAll("\\s+", " ")
                 .trim()
                 .toLowerCase(Locale.ROOT);
-    }
-
-    private void approveSafely(String connectionId, String fingerprint, String dialect, String question, String sql) {
-        try {
-            memory.markApproved(connectionId, fingerprint, dialect, question, sql);
-        } catch (RuntimeException ex) {
-            log.warn("Failed to mark SQL as APPROVED in learning repository: {}", ex.getMessage());
-        }
     }
 
     private void recordSafely(
