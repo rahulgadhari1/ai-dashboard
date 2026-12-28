@@ -273,15 +273,32 @@ public class AgentService {
 
     private DashboardResponse dashboard(String prompt, QueryIntent intent, List data, String sql) {
         List safeData = data == null ? Collections.emptyList() : data;
+        if (safeData.isEmpty()) {
+            log.info("No records returned for prompt='{}'. Returning MESSAGE empty-state response.", prompt);
+            String emptyMsg = "No matching records were found for the current filters or date range. Try widening the date window or checking the data horizon.";
+            return DashboardResponse.builder()
+                    .prompt(prompt)
+                    .sql(sql)
+                    .chartType("MESSAGE")
+                    .intent(intent)
+                    .recordCount(0)
+                    .records(Collections.emptyList())
+                    .insights(List.of(emptyMsg))
+                    .kpis(Collections.emptyMap())
+                    .layout(null)
+                    .datasets(Collections.emptyMap())
+                    .widget(null)
+                    .widgets(Collections.emptyList())
+                    .build();
+        }
+
         DashboardDecision decision = visualizationDecisionEngine.decide(prompt, safeData);
         Map kpis = kpiGeneratorService.generate(decision, safeData);
         List insights = insightGeneratorService.generateInsights(decision, safeData);
         DashboardSummary summary = sql.startsWith("LOCAL_FILE")
                 ? summaryBuilder.build(intent, safeData)
                 : summaryBuilder.build(intent, safeData, sql);
-        DashboardLayout layout = safeData.isEmpty()
-                ? null
-                : layoutAgentService.generateLayout(prompt, summary);
+        DashboardLayout layout = layoutAgentService.generateLayout(prompt, summary);
         Map datasets = dataAssembler.buildDatasets(prompt, safeData, kpis);
 
         String resolvedChartType = decision.getChartType().name();

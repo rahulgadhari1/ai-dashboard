@@ -1,6 +1,7 @@
 package com.bayer.ai.aidashboard.adaptive;
 
 import lombok.extern.slf4j.Slf4j;
+import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -14,6 +15,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -87,6 +89,30 @@ public class AdaptiveSqlOrchestrator {
     private static final Pattern EXPLICIT_TIME_REQUEST_PATTERN = Pattern.compile(
             "(?i)\\b(by\\s+(day|daily|week|weekly|month|monthly|quarter|quarterly|year|yearly)|"
                     + "over\\s+time|time\\s+series|trend|trends|per\\s+(day|week|month|quarter|year))\\b"
+    );
+
+    private static final Pattern DATE_DIFF_INTERVAL_PATTERN = Pattern.compile(
+            "(?i)\\(\\s*([a-z_][a-z0-9_.]*)\\s*-\\s*current_date\\s*\\)\\s*(<=|>=|<|>|=|!=|<>)\\s*interval\\s+'([^']+)'"
+    );
+
+    private static final Pattern MISSING_GROUPING_PATTERN = Pattern.compile(
+            "(?i)Missing grouping concept:\\s*([^;\\n]+)"
+    );
+
+    private static final Pattern OUTER_CLAUSE_BOUNDARY_PATTERN = Pattern.compile(
+            "(?i)\\b(?:group\\s+by|having|order\\s+by|limit|fetch)\\b"
+    );
+
+    private static final Pattern JOIN_ON_CLAUSE_PATTERN = Pattern.compile(
+            "(?is)(\\b(?:(?:inner|left|right|full)(?:\\s+outer)?|cross)?\\s*join\\s+[^\\s()]+(?:\\s+(?:as\\s+)?[a-z_][a-z0-9_]*)?\\s+on\\s+)([^\\n;]+?)(?=\\s*(?:\\b(?:(?:inner|left|right|full)(?:\\s+outer)?|cross)?\\s*join\\b|\\bwhere\\b|\\bgroup\\s+by\\b|\\bhaving\\b|\\border\\s+by\\b|\\blimit\\b|\\bfetch\\b|$))"
+    );
+
+    private static final Pattern OUTER_GROUP_BY_PATTERN = Pattern.compile(
+            "(?is)(\\bgroup\\s+by\\s+)(.+?)(?=\\s*(?:\\bhaving\\b|\\border\\s+by\\b|\\blimit\\b|\\bfetch\\b|$))"
+    );
+
+    private static final Pattern CTE_DEF_PATTERN = Pattern.compile(
+            "(?is)(?:with|,\\s*)([a-z_][a-z0-9_]*)\\s+as\\s*\\(\\s*select\\b(.+?)\\bfrom\\b"
     );
 
     private static final int MAX_DIAGNOSTIC_CHARS = 2800;
@@ -185,6 +211,11 @@ public class AdaptiveSqlOrchestrator {
         SemanticExpressionPreflight.requireValid(resolved);
 
         AnalyticalTemporalContract temporalContract = temporalContractAdapter.resolve(resolved);
+        if (effectiveMaxAttempts == 1) {
+            log.info("Running in single-attempt local mode with deterministic self-heal enabled. connection={}, fingerprint={}",
+                    connectionId, snapshot.fingerprint());
+        }
+
         String requirements = semanticPrompts.build(resolved);
 
         boolean allowTimeExamples = temporalContract.requiresTimeBucketing()
@@ -192,30 +223,17 @@ public class AdaptiveSqlOrchestrator {
                 || asksForTimeBreakdown(question);
 
         List examples = allowTimeExamples
-                ? memory.verifiedExamplesForQuestion(
-                connectionId,
-                snapshot.fingerprint(),
-                snapshot.dialect(),
-                question,
-                2
-        )
+                ? memory.verifiedExamplesForQuestion(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, 2)
                 : List.of();
 
-        List rawFailureHints = memory.recentFailureHints(
-                connectionId,
-                snapshot.fingerprint(),
-                snapshot.dialect(),
-                2
-        );
+        List rawFailureHints = memory.recentFailureHints(connectionId, snapshot.fingerprint(), snapshot.dialect(), 2);
 
         Set<String> uniqueHints = new LinkedHashSet<>();
         if (rawFailureHints != null) {
             for (Object hintObj : rawFailureHints) {
                 if (hintObj != null) {
                     String hint = String.valueOf(hintObj).trim();
-                    if (!hint.isEmpty()) {
-                        uniqueHints.add(hint);
-                    }
+                    if (!hint.isEmpty()) uniqueHints.add(hint);
                 }
             }
         }
@@ -232,15 +250,9 @@ public class AdaptiveSqlOrchestrator {
         log.info(
                 "Adaptive SQL generation started. connection={}, fingerprint={}, "
                         + "dimensions={}, measures={}, calculations={}, timeBuckets={}, lookbackWindows={}, examples={}, failureHints={}",
-                connectionId,
-                snapshot.fingerprint(),
-                resolved.dimensions().size(),
-                resolved.measures().size(),
-                resolved.calculations().size(),
-                temporalContract.timeBuckets().size(),
-                temporalContract.lookbackWindows().size(),
-                examples.size(),
-                uniqueHints.size()
+                connectionId, snapshot.fingerprint(), resolved.dimensions().size(), resolved.measures().size(),
+                resolved.calculations().size(), temporalContract.timeBuckets().size(),
+                temporalContract.lookbackWindows().size(), examples.size(), uniqueHints.size()
         );
 
         for (int attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
@@ -298,8 +310,8 @@ public class AdaptiveSqlOrchestrator {
                     duplicateEscalated = true;
                     diagnostic = buildRepairDiagnostic(snapshot, "", lastFailure)
                             + "\nDUPLICATE_REWRITE_MODE: Candidate sha256=" + candidateHash
-                            + " repeated an invalidated CTE/join plan. Remove unverified JOIN clauses and "
-                            + "forbidden predicates; join the owning table from COLUMN_OWNERS via ALLOWED_JOINS."
+                            + " repeated an invalidated CTE/join plan. STRICT_CTE_ALLOWLIST: Do NOT create CTEs "
+                            + "for tables outside BOUND_MEASURE_TABLES or join on columns rejected by FORBIDDEN_COLUMNS."
                             + "\nPREVIOUS_INVALID_SQL (do not repeat):\n"
                             + normalizedSql.substring(0, Math.min(normalizedSql.length(), 4000));
                     log.warn("Repeated SQL candidate detected; escalating rewrite once. attempt={}, sha256={}, previousFailure={}",
@@ -354,6 +366,21 @@ public class AdaptiveSqlOrchestrator {
                 return validatedSql;
 
             } catch (RuntimeException primaryEx) {
+                String healedSql = tryDeterministicSqlSelfHeal(snapshot, resolved, temporalContract, normalizedSql, primaryEx.getMessage());
+                if (healedSql != null && !healedSql.equals(normalizedSql)) {
+                    try {
+                        log.info("Attempting deterministic SQL self-heal. attempt={}, connection={}", attempt, connectionId);
+                        String validatedHealed = validateAndPlanCandidate(
+                                connectionId, snapshot, question, resolved, temporalContract, healedSql, attempt
+                        );
+                        log.info("Deterministic SQL self-heal passed in {} ms. attempt={}", elapsedMs(startNs), attempt);
+                        recordSafely(connectionId, snapshot.fingerprint(), snapshot.dialect(), question, validatedHealed, "PLANNED", null, null);
+                        return validatedHealed;
+                    } catch (RuntimeException healEx) {
+                        log.warn("Deterministic SQL self-heal failed validation/planning: {}", healEx.getMessage());
+                    }
+                }
+
                 if (isMissingRankFunctionError(primaryEx.getMessage())) {
                     String wrappedSql = wrapTopOrderLimitWithDenseRank(normalizedSql);
                     if (wrappedSql != null && !wrappedSql.equals(normalizedSql)) {
@@ -376,6 +403,10 @@ public class AdaptiveSqlOrchestrator {
 
                 String currentFailure = dedupeFailureMessage("SQL validation failed: " + primaryEx.getMessage());
                 String categorySignature = primaryEx.getClass().getName() + ":" + normalizeFailureCategory(primaryEx.getMessage());
+                if (attempt == effectiveMaxAttempts) {
+                    log.warn("First/final attempt failed validation; no further retries configured (dashboard.adaptive.max-attempts={}). connection={}, reason={}",
+                            effectiveMaxAttempts, connectionId, currentFailure);
+                }
                 if (attempt > 1 && categorySignature.equals(lastFailureStageOrType)) {
                     log.warn("Repair stalled on identical validation category; aborting. attempt={}", attempt);
                     lastFailure = currentFailure;
@@ -396,6 +427,305 @@ public class AdaptiveSqlOrchestrator {
         throw new IllegalStateException(
                 "No valid SQL after attempts (elapsed=" + elapsedMs(startNs) + "ms). Last failure: " + lastFailure
         );
+    }
+
+    @Nullable
+    private String tryDeterministicSqlSelfHeal(
+            SchemaSnapshot snapshot,
+            ResolvedAnalyticalRequest resolved,
+            AnalyticalTemporalContract temporalContract,
+            String sql,
+            @Nullable String errorMessage
+    ) {
+        if (sql == null || sql.isBlank() || errorMessage == null || errorMessage.isBlank()) {
+            return null;
+        }
+        String healed = sql;
+
+        // 1. Fix PostgreSQL date - CURRENT_DATE < INTERVAL '...'
+        Matcher dateDiffMatcher = DATE_DIFF_INTERVAL_PATTERN.matcher(healed);
+        if (dateDiffMatcher.find()) {
+            healed = dateDiffMatcher.replaceAll("$1 $2 CURRENT_DATE + INTERVAL '$3'");
+        }
+
+        // 2. Collect unknown alias.col references and unprojected CTE columns
+        Map<String, Set<String>> badColsByAlias = new LinkedHashMap<>();
+        collectBadColsFromMessage(errorMessage, badColsByAlias);
+
+        for (Map.Entry<String, Set<String>> entry : badColsByAlias.entrySet()) {
+            String alias = entry.getKey();
+            for (String badCol : entry.getValue()) {
+                healed = healed.replaceAll("(?i),?\\s*\\b" + Pattern.quote(alias + "." + badCol) + "\\b\\s*,?", " ");
+            }
+        }
+
+        if (!badColsByAlias.isEmpty()) {
+            healed = rewriteJoinOnClauses(healed, badColsByAlias);
+        }
+
+        healed = healed.replaceAll(",\\s*,", ",")
+                .replaceAll(",\\s*\\bFROM\\b", " FROM")
+                .replaceAll("\\bSELECT\\s*,", "SELECT ");
+
+        // 3. Add missing bound grouping dimensions to outer SELECT (reuse existing outer table alias if present)
+        List<String> missingConcepts = new ArrayList<>();
+        Matcher missGrp = MISSING_GROUPING_PATTERN.matcher(errorMessage);
+        while (missGrp.find()) {
+            missingConcepts.add(missGrp.group(1).trim().toLowerCase(Locale.ROOT));
+        }
+
+        if (!missingConcepts.isEmpty() && resolved.dimensions() != null && snapshot != null) {
+            Map<String, ResolvedAnalyticalRequest.Binding> dimsByNorm = new HashMap<>();
+            for (var d : resolved.dimensions()) {
+                if (d.businessTerm() != null) {
+                    dimsByNorm.put(d.businessTerm().trim().toLowerCase(Locale.ROOT), d);
+                }
+            }
+
+            int outerFromIdx = findLastOuterFromIndex(healed);
+            String outerSection = outerFromIdx >= 0 ? healed.substring(outerFromIdx) : healed;
+            String outerFromAlias = findOuterFromAlias(outerSection);
+
+            List<String> joinsToInsert = new ArrayList<>();
+            List<String> selectToInsert = new ArrayList<>();
+            List<String> groupByToInsert = new ArrayList<>();
+            Set<String> joinedAliases = new HashSet<>();
+
+            for (String concept : missingConcepts) {
+                ResolvedAnalyticalRequest.Binding binding = dimsByNorm.get(concept);
+                if (binding == null || binding.table() == null || binding.column() == null) continue;
+                String tableLower = binding.table().toLowerCase(Locale.ROOT);
+                String colLower = binding.column().toLowerCase(Locale.ROOT);
+
+                String existingAlias = findExistingOuterAlias(outerSection, tableLower);
+                String targetAlias;
+                if (existingAlias != null) {
+                    targetAlias = existingAlias;
+                } else {
+                    targetAlias = "d_" + tableLower.replaceAll("[^a-z0-9_]+", "_");
+                    if (joinedAliases.add(targetAlias)) {
+                        String qualifiedTable = (binding.schema() != null && !binding.schema().isBlank())
+                                ? binding.schema().toLowerCase(Locale.ROOT) + "." + tableLower
+                                : tableLower;
+                        SchemaSnapshot.ForeignKeyInfo fk = findFkToTable(snapshot, tableLower);
+                        if (fk != null && outerFromAlias != null) {
+                            joinsToInsert.add("LEFT JOIN " + qualifiedTable + " " + targetAlias
+                                    + " ON " + outerFromAlias + "." + fk.sourceColumn().toLowerCase(Locale.ROOT)
+                                    + " = " + targetAlias + "." + fk.targetColumn().toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+
+                String qualifiedRef = targetAlias + "." + colLower;
+                if (!healed.toLowerCase(Locale.ROOT).contains(qualifiedRef)) {
+                    selectToInsert.add(qualifiedRef + " AS " + colLower);
+                    groupByToInsert.add(qualifiedRef);
+                }
+            }
+
+            if (!joinsToInsert.isEmpty()) {
+                int boundaryIdx = findLastOuterBoundaryIndex(healed);
+                String joinBlock = "\n" + String.join("\n", joinsToInsert) + "\n";
+                healed = boundaryIdx >= 0
+                        ? healed.substring(0, boundaryIdx) + joinBlock + healed.substring(boundaryIdx)
+                        : healed + joinBlock;
+            }
+            if (!selectToInsert.isEmpty()) {
+                int outerSelectIdx = findLastOuterSelectIndex(healed);
+                if (outerSelectIdx >= 0) {
+                    int insertAt = outerSelectIdx + "SELECT".length();
+                    healed = healed.substring(0, insertAt)
+                            + " " + String.join(", ", selectToInsert) + ","
+                            + healed.substring(insertAt);
+                }
+            }
+            if (!groupByToInsert.isEmpty()) {
+                healed = appendToOuterGroupBy(healed, groupByToInsert);
+            }
+        }
+
+        // 4. Inner AST-driven convergence passes (no LLM calls) for cascading CTE projection errors
+        for (int pass = 0; pass < 2; pass++) {
+            try {
+                CCJSqlParserUtil.parse(healed);
+                analyticalAst.validate(resolved, temporalContract, snapshot, healed);
+                return healed;
+            } catch (Exception astEx) {
+                Map<String, Set<String>> extraBadCols = new LinkedHashMap<>();
+                collectBadColsFromMessage(astEx.getMessage(), extraBadCols);
+                if (extraBadCols.isEmpty()) {
+                    break;
+                }
+                for (Map.Entry<String, Set<String>> entry : extraBadCols.entrySet()) {
+                    badColsByAlias.computeIfAbsent(entry.getKey(), k -> new LinkedHashSet<>()).addAll(entry.getValue());
+                }
+                healed = rewriteJoinOnClauses(healed, extraBadCols);
+            }
+        }
+
+        if (healed.equals(sql)) {
+            return null;
+        }
+        try {
+            CCJSqlParserUtil.parse(healed);
+            return healed;
+        } catch (Exception parseEx) {
+            log.debug("Discarding self-healed SQL due to parse failure: {}", parseEx.getMessage());
+            return null;
+        }
+    }
+
+    private void collectBadColsFromMessage(@Nullable String errorMessage, Map<String, Set<String>> badColsByAlias) {
+        if (errorMessage == null || errorMessage.isBlank()) return;
+        Matcher unkMatcher = TABLE_IN_COL_ERR_PATTERN.matcher(errorMessage);
+        while (unkMatcher.find()) {
+            badColsByAlias.computeIfAbsent(unkMatcher.group(1).toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>())
+                    .add(unkMatcher.group(2).toLowerCase(Locale.ROOT));
+        }
+        Matcher cteProjMatcher = CTE_PROJ_PATTERN.matcher(errorMessage);
+        while (cteProjMatcher.find()) {
+            String ref = cteProjMatcher.group(1).toLowerCase(Locale.ROOT);
+            int dot = ref.indexOf('.');
+            if (dot > 0) {
+                badColsByAlias.computeIfAbsent(ref.substring(0, dot), k -> new LinkedHashSet<>())
+                        .add(ref.substring(dot + 1));
+            }
+        }
+    }
+
+    @Nullable
+    private String findExistingOuterAlias(String outerSection, String tableLower) {
+        Pattern p = Pattern.compile(
+                "(?i)\\b(?:from|join)\\s+(?:[a-z_][a-z0-9_]*\\.)?" + Pattern.quote(tableLower)
+                        + "(?:\\s+(?:as\\s+)?([a-z_][a-z0-9_]*))?\\b"
+        );
+        Matcher m = p.matcher(outerSection);
+        if (m.find()) {
+            String alias = m.group(1);
+            if (alias != null && !alias.isBlank()
+                    && !Set.of("on", "where", "group", "order", "having", "limit", "join", "left", "right", "inner", "full", "cross")
+                    .contains(alias.toLowerCase(Locale.ROOT))) {
+                return alias.toLowerCase(Locale.ROOT);
+            }
+            return tableLower;
+        }
+        return null;
+    }
+
+    @Nullable
+    private String findOuterFromAlias(String outerSection) {
+        Pattern p = Pattern.compile(
+                "(?i)\\bfrom\\s+(?:[a-z_][a-z0-9_]*\\.)?([a-z_][a-z0-9_]*)(?:\\s+(?:as\\s+)?([a-z_][a-z0-9_]*))?\\b"
+        );
+        Matcher m = p.matcher(outerSection);
+        if (m.find()) {
+            String tableOrCte = m.group(1);
+            String alias = m.group(2);
+            if (alias != null && !alias.isBlank()
+                    && !Set.of("on", "where", "group", "order", "having", "limit", "join", "left", "right", "inner", "full", "cross")
+                    .contains(alias.toLowerCase(Locale.ROOT))) {
+                return alias.toLowerCase(Locale.ROOT);
+            }
+            return tableOrCte.toLowerCase(Locale.ROOT);
+        }
+        return null;
+    }
+
+    private String appendToOuterGroupBy(String sql, List<String> colsToAdd) {
+        int outerFromIdx = findLastOuterFromIndex(sql);
+        if (outerFromIdx < 0) return sql;
+        String prefix = sql.substring(0, outerFromIdx);
+        String tail = sql.substring(outerFromIdx);
+        Matcher m = OUTER_GROUP_BY_PATTERN.matcher(tail);
+        if (!m.find()) return sql;
+        String existing = m.group(2).stripTrailing();
+        List<String> missing = colsToAdd.stream()
+                .filter(c -> !existing.toLowerCase(Locale.ROOT).contains(c.toLowerCase(Locale.ROOT)))
+                .toList();
+        if (missing.isEmpty()) return sql;
+        String replacement = m.group(1) + existing + ", " + String.join(", ", missing);
+        return prefix + tail.substring(0, m.start()) + replacement + tail.substring(m.end());
+    }
+
+    private String rewriteJoinOnClauses(String sql, Map<String, Set<String>> badColsByAlias) {
+        Matcher matcher = JOIN_ON_CLAUSE_PATTERN.matcher(sql);
+        StringBuffer out = new StringBuffer();
+        while (matcher.find()) {
+            String prefix = matcher.group(1);
+            String condBlock = matcher.group(2);
+            String[] parts = condBlock.split("(?i)\\s+(?:and|or)\\s+");
+            List<String> kept = new ArrayList<>();
+            for (String part : parts) {
+                String trimmed = part.trim();
+                if (trimmed.isEmpty()) continue;
+                if (!referencesAnyBadCol(trimmed, badColsByAlias)) {
+                    kept.add(trimmed);
+                }
+            }
+            String replacement = kept.isEmpty()
+                    ? prefix + "TRUE"
+                    : prefix + String.join(" AND ", kept);
+            matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(out);
+        return out.toString();
+    }
+
+    private boolean referencesAnyBadCol(String expr, Map<String, Set<String>> badColsByAlias) {
+        String lower = expr.toLowerCase(Locale.ROOT);
+        for (Map.Entry<String, Set<String>> entry : badColsByAlias.entrySet()) {
+            String alias = entry.getKey();
+            for (String col : entry.getValue()) {
+                if (lower.contains(alias + "." + col)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private SchemaSnapshot.ForeignKeyInfo findFkToTable(SchemaSnapshot snapshot, String targetTable) {
+        if (snapshot.foreignKeys() == null) return null;
+        return snapshot.foreignKeys().stream()
+                .filter(fk -> fk.targetTable() != null && fk.targetTable().equalsIgnoreCase(targetTable))
+                .findFirst()
+                .orElse(null);
+    }
+
+    private int findLastOuterFromIndex(String sql) {
+        int depth = 0;
+        int lastFromIdx = -1;
+        for (int i = 0; i < sql.length(); i++) {
+            char ch = sql.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') depth = Math.max(0, depth - 1);
+            else if (depth == 0 && regionMatchesWord(sql, i, "from")) {
+                lastFromIdx = i;
+            }
+        }
+        return lastFromIdx;
+    }
+
+    private int findLastOuterSelectIndex(String sql) {
+        int depth = 0;
+        int lastIdx = -1;
+        for (int i = 0; i < sql.length(); i++) {
+            char ch = sql.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') depth = Math.max(0, depth - 1);
+            else if (depth == 0 && regionMatchesWord(sql, i, "select")) {
+                lastIdx = i;
+            }
+        }
+        return lastIdx;
+    }
+
+    private int findLastOuterBoundaryIndex(String sql) {
+        int lastFromIdx = findLastOuterFromIndex(sql);
+        if (lastFromIdx < 0) return -1;
+        Matcher m = OUTER_CLAUSE_BOUNDARY_PATTERN.matcher(sql.substring(lastFromIdx));
+        return m.find() ? lastFromIdx + m.start() : -1;
     }
 
     private CompiledExpressionPlan compileApprovedExpressions(ResolvedAnalyticalRequest request,
@@ -506,15 +836,11 @@ public class AdaptiveSqlOrchestrator {
     }
 
     private boolean matchesAnyTerm(String diagnosticMsg, Set<String> terms) {
-        if (diagnosticMsg == null || terms == null || terms.isEmpty()) {
-            return false;
-        }
+        if (diagnosticMsg == null || terms == null || terms.isEmpty()) return false;
         String lowerMsg = diagnosticMsg.trim().toLowerCase(Locale.ROOT);
         for (String term : terms) {
             String lowerTerm = term.trim().toLowerCase(Locale.ROOT);
-            if (lowerTerm.isEmpty()) {
-                continue;
-            }
+            if (lowerTerm.isEmpty()) continue;
             if (lowerMsg.equals(lowerTerm)
                     || lowerMsg.startsWith(lowerTerm + " ")
                     || lowerMsg.startsWith(lowerTerm + "(")

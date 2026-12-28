@@ -6,6 +6,7 @@ spring:
     url: jdbc:postgresql://localhost:5432/analytics
     username: postgres
     password: postgres
+    driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: 10
       connection-timeout: 5000
@@ -16,12 +17,14 @@ spring:
     show-sql: false
 
   ai:
+    model:
+      chat: ollama
     ollama:
       base-url: http://localhost:11434
       chat:
         options:
           model: dashboard-agent
-          temperature: 0
+          temperature: 0.0
           num-ctx: 8192
           num-predict: 768
 
@@ -43,14 +46,15 @@ logging:
     org.springframework.ai: WARN
     org.hibernate.SQL: WARN
     com.bayer.ai.aidashboard: DEBUG
-    # com.bayer.ai.aidashboard.adaptive: DEBUG
+    com.bayer.ai.aidashboard.adaptive: DEBUG
 
 dashboard:
   semantic:
     bootstrap:
       enabled: false
     expression-bootstrap:
-      enabled: true
+      enabled: false
+      skip-composite-terms: true
       max-proposals-per-request: 8
   adaptive:
     enabled: true
@@ -58,6 +62,9 @@ dashboard:
     default-connection: default
     allowed-connections: default
     use-primary-learning-store: false
+    require-all-calculation-expressions: false
+    auto-approve-semantic-definitions: true
+    auto-bind-ambiguous-by-discovery: true
     max-attempts: 2
     intent-enrichment:
       skip-when-resolved: true

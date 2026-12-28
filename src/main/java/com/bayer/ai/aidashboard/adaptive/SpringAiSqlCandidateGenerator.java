@@ -30,13 +30,20 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             Pattern.compile("Unknown column reference\\s+[a-zA-Z0-9_]+\\.([a-zA-Z0-9_]+)\\s*\\(table\\s+([a-zA-Z0-9_.-]+)\\)",
                     Pattern.CASE_INSENSITIVE);
 
+    private record DiagnosticConstraints(
+            Set<String> forbiddenColumnsFlat,
+            Set<String> forbiddenJoinPredicates,
+            Map<String, Set<String>> forbiddenColumnsByTable
+    ) {}
+
     private final ChatClient chatClient;
     private final SchemaGraphService schemaGraphService;
     private final MetricRegistry metricRegistry;
     private final TemporalContractAdapter temporalContractAdapter;
+    private final MultiFactCteSkeletonBuilder cteSkeletonBuilder;
 
     public SpringAiSqlCandidateGenerator(ChatClient chatClient) {
-        this(chatClient, new SchemaGraphService(), new NoopMetricRegistry());
+        this(chatClient, new SchemaGraphService(), new NoopMetricRegistry(), new MultiFactCteSkeletonBuilder());
     }
 
     public SpringAiSqlCandidateGenerator(
@@ -44,10 +51,20 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             @Nullable SchemaGraphService schemaGraphService,
             @Nullable MetricRegistry metricRegistry
     ) {
+        this(chatClient, schemaGraphService, metricRegistry, new MultiFactCteSkeletonBuilder());
+    }
+
+    public SpringAiSqlCandidateGenerator(
+            ChatClient chatClient,
+            @Nullable SchemaGraphService schemaGraphService,
+            @Nullable MetricRegistry metricRegistry,
+            @Nullable MultiFactCteSkeletonBuilder cteSkeletonBuilder
+    ) {
         this.chatClient = chatClient;
         this.schemaGraphService = schemaGraphService == null ? new SchemaGraphService() : schemaGraphService;
         this.metricRegistry = metricRegistry == null ? new NoopMetricRegistry() : metricRegistry;
         this.temporalContractAdapter = new TemporalContractAdapter(new TemporalContractExtractor());
+        this.cteSkeletonBuilder = cteSkeletonBuilder == null ? new MultiFactCteSkeletonBuilder() : cteSkeletonBuilder;
     }
 
     @Autowired
@@ -55,7 +72,8 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
             ChatClient chatClient,
             @Nullable SchemaGraphService schemaGraphService,
             @Nullable ObjectProvider<MetricRegistry> metricRegistryProvider,
-            @Nullable ObjectProvider<TemporalContractAdapter> temporalContractAdapterProvider
+            @Nullable ObjectProvider<TemporalContractAdapter> temporalContractAdapterProvider,
+            @Nullable ObjectProvider<MultiFactCteSkeletonBuilder> cteSkeletonBuilderProvider
     ) {
         this.chatClient = chatClient;
         this.schemaGraphService = schemaGraphService == null ? new SchemaGraphService() : schemaGraphService;
@@ -66,6 +84,9 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 ? new TemporalContractAdapter(new TemporalContractExtractor())
                 : temporalContractAdapterProvider.getIfAvailable(
                 () -> new TemporalContractAdapter(new TemporalContractExtractor()));
+        this.cteSkeletonBuilder = cteSkeletonBuilderProvider == null
+                ? new MultiFactCteSkeletonBuilder()
+                : cteSkeletonBuilderProvider.getIfAvailable(MultiFactCteSkeletonBuilder::new);
     }
 
     @Override
@@ -195,15 +216,17 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 ? "NONE (no cross-table joins are authorized without verified relationships)"
                 : String.join("\n", allowedJoins);
 
+        MultiFactCteSkeletonBuilder.SkeletonPlan skeletonPlan = cteSkeletonBuilder.build(
+                schema, graph, resolved, temporalContract, expressions
+        );
+
         String keyOverlapHints = buildSharedKeyHints(allowlistByTable);
         String tableReachabilitySummary = buildTableReachabilitySummary(allowlistByTable, relevantFks);
         String tableGroupingCapabilities = buildTableGroupingCapabilities(allowlistByTable, relevantFks);
         String factGrainIntersection = buildFactGrainIntersection(allowlistByTable, measureSources);
         String boundFilterBindings = buildBoundFilterBindings(resolved);
         String columnOwnersSection = buildColumnOwnersSection(allowlistByTable, resolved, diagConstraints);
-
-        log.debug("SQL prompt join context. connection={}, allowedJoins={}, disconnectedSources={}, hasSharedKeyHints={}",
-                resolved.connectionId(), allowedJoins.size(), disconnectedSources, !keyOverlapHints.isBlank());
+        String safeJoinKeysSection = buildSafeJoinKeysSection(allowlistByTable, relevantFks);
 
         String absenceSummary = buildAbsenceSummary(allowlistByTable, resolved);
         for (var binding : java.util.stream.Stream.concat(resolved.dimensions().stream(), resolved.measures().stream()).toList()) {
@@ -233,17 +256,17 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 STRICT SCHEMA LOCK:
 - Use ONLY tables in ALLOWED_TABLES and columns in ALLOWED_COLUMNS.
 - Every qualified (alias.col) and unqualified column MUST exist on that exact underlying table or CTE.
+- STRICT_NO_UNBOUND_CTES: Do NOT invent CTEs or subqueries over tables outside BOUND_MEASURE_TABLES unless directly connected to a bound table via ALLOWED_JOINS.
+- Every CTE must explicitly project every column and alias referenced by outer SELECT, JOIN, WHERE, GROUP BY, or ORDER BY clauses.
 - NEVER invent join keys or columns on a table; if a column is not in that table's ALLOWED_COLUMNS list, you CANNOT reference or GROUP BY it from that table.
 - NEVER reference any column or join predicate listed in FORBIDDEN_COLUMNS or FORBIDDEN_JOIN_PREDICATES.
 - JOIN_OWNER_RULE: When a column is listed in FORBIDDEN_COLUMNS on one table, check COLUMN_OWNERS and join an owning table via ALLOWED_JOINS instead of keeping the predicate on the rejected table.
 - Honor BOUND_FILTER_BINDINGS and COLUMN_OWNERS: filter on the exact bound column and join its owning table via ALLOWED_JOINS rather than substituting another table or column; prefer case-insensitive text matching (ILIKE / LOWER) for text literals.
+- If DETERMINISTIC_CTE_SKELETON is provided, preserve its CTE grain, join keys, dimension joins, and DENSE_RANK/NULLIF structure on the 1st attempt.
 - NEVER nest aggregate functions (e.g. SUM(SUM(...)) or SUM(x - SUM(...))).
-- Every CTE must explicitly project every join key and output column referenced by outer queries.
 - Every alias referenced in SELECT/WHERE/GROUP BY/ORDER BY/ON MUST be explicitly declared in that SAME query block; outer queries may ONLY qualify columns using declared CTE/table aliases (never sibling CTE source aliases).
 - NEVER write scalar subqueries inside SELECT, WHERE, or BETWEEN predicates; express date windows and lookups via explicit CTEs and JOIN ... ON clauses.
 - Every cross-table JOIN MUST match an edge in ALLOWED_JOINS (in either direction). Do NOT invent direct joins between tables that are not directly connected in ALLOWED_JOINS.
-- Self-healing grain rule: if a requested grouping attribute is only reachable on one fact/dimension subtree and NOT on another fact table's FK path, omit that attribute from the CTE that cannot reach it, aggregate each fact source at its finest compatible grain, and join CTEs only on their shared projected keys.
-- Respect COLUMN_ABSENCE_NOTES and FACT_GRAIN_INTERSECTION: if a table lacks a requested column or join key, aggregate that source at its own valid grain in a CTE and bridge it through a shared key present in FACT_GRAIN_INTERSECTION.
 - Never compute a ratio with identical numerator and denominator (e.g. x / NULLIF(x, 0)).
 - Use APPROVED_COMPILED_EXPRESSIONS verbatim whenever present. For any requested derived metric, ratio, window, or deficit not in APPROVED_COMPILED_EXPRESSIONS, compute it cleanly with standard SQL arithmetic (using NULLIF and CASE WHEN) from ALLOWED_COLUMNS.
 - Honor all VERIFIED DIMENSIONS, VERIFIED MEASURES, VERIFIED CALCULATIONS, FILTERS, TIME, RANKINGS, AGGREGATION GRAIN, and SORTING in SEMANTIC_PLAN.
@@ -266,10 +289,18 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 ? ""
                 : "\nFORBIDDEN_JOIN_PREDICATES:\n" + String.join("\n", diagConstraints.forbiddenJoinPredicates());
 
+        String skeletonSection = skeletonPlan.hasSkeleton()
+                ? "\nDETERMINISTIC_CTE_SKELETON (structural blueprint; verify predicates & aliases against ALLOWED_COLUMNS):\n"
+                + skeletonPlan.sqlSkeleton()
+                : "";
+
         String userPrompt = "DIALECT: " + schema.dialect()
+                + "\nBOUND_MEASURE_TABLES: " + String.join(", ", measureSources)
                 + "\nALLOWED_TABLES: " + String.join(", ", allowlistByTable.keySet())
                 + "\nALLOWED_COLUMNS:\n" + allowlistBlock
                 + "\nALLOWED_JOINS:\n" + joinsSection
+                + (safeJoinKeysSection.isBlank() ? "" : "\nSAFE_JOIN_KEYS:\n" + safeJoinKeysSection)
+                + skeletonSection
                 + forbiddenColsSection
                 + forbiddenJoinsSection
                 + (boundFilterBindings.isBlank() ? "" : "\nBOUND_FILTER_BINDINGS:\n" + boundFilterBindings)
@@ -287,10 +318,11 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
                 + "\nQUESTION:\n" + question
                 + (diagnostic == null || diagnostic.isBlank() ? "" : "\nREPAIR_CONSTRAINTS:\n" + diagnostic);
 
-        log.info("Sending SQL prompt to LLM. connection={}, fingerprint={}, tables={}/{}, allowedJoins={}, disconnectedSources={}, forbiddenCols={}, forbiddenJoins={}, question='{}'",
+        log.info("Sending SQL prompt to LLM (local). connection={}, fingerprint={}, tables={}/{}, boundMeasureTables={}, allowedJoins={}, multiFact={}, disconnectedSources={}, forbiddenCols={}, forbiddenJoins={}, question='{}'",
                 resolved.connectionId(), resolved.schemaFingerprint(),
-                tablesToInclude.size(), schema.tables().size(), allowedJoins.size(), disconnectedSources,
-                diagConstraints.forbiddenColumnsFlat().size(), diagConstraints.forbiddenJoinPredicates().size(), question);
+                tablesToInclude.size(), schema.tables().size(), measureSources, allowedJoins.size(), skeletonPlan.multiFact(),
+                disconnectedSources, diagConstraints.forbiddenColumnsFlat().size(),
+                diagConstraints.forbiddenJoinPredicates().size(), question);
 
         String response = chatClient.prompt()
                 .system(systemPrompt)
@@ -324,6 +356,35 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
 
         log.info("SQL candidate ready for connection={}, length={}", resolved.connectionId(), cleaned.length());
         return cleaned;
+    }
+
+    private String buildSafeJoinKeysSection(
+            Map<String, Set<String>> allowlistByTable,
+            List<SchemaSnapshot.ForeignKeyInfo> relevantFks
+    ) {
+        Map<String, Set<String>> fkColsByTable = new LinkedHashMap<>();
+        for (var fk : relevantFks) {
+            if (fk.sourceTable() != null && fk.sourceColumn() != null) {
+                fkColsByTable.computeIfAbsent(fk.sourceTable().toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>())
+                        .add(fk.sourceColumn().toLowerCase(Locale.ROOT));
+            }
+        }
+        List<String> lines = new ArrayList<>();
+        for (var entry : allowlistByTable.entrySet()) {
+            String key = entry.getKey();
+            String shortName = key.contains(".") ? key.substring(key.indexOf('.') + 1) : key;
+            Set<String> cols = entry.getValue();
+            Set<String> fkCols = fkColsByTable.getOrDefault(shortName, Set.of());
+            if (!fkCols.isEmpty()) {
+                lines.add(shortName + " fk_cols=[" + String.join(", ", fkCols) + "]");
+            } else {
+                List<String> idCols = cols.stream().filter(c -> c.endsWith("_id")).toList();
+                if (!idCols.isEmpty()) {
+                    lines.add(shortName + " id_cols=[" + String.join(", ", idCols) + "]");
+                }
+            }
+        }
+        return String.join("\n", lines);
     }
 
     private String buildColumnOwnersSection(
@@ -437,12 +498,6 @@ public class SpringAiSqlCandidateGenerator implements SqlCandidateGenerator {
         }
         return String.join("\n", lines);
     }
-
-    private record DiagnosticConstraints(
-            Set<String> forbiddenColumnsFlat,
-            Set<String> forbiddenJoinPredicates,
-            Map<String, Set<String>> forbiddenColumnsByTable
-    ) {}
 
     private DiagnosticConstraints extractDiagnosticConstraints(@Nullable String diagnostic) {
         Set<String> flatCols = new LinkedHashSet<>();

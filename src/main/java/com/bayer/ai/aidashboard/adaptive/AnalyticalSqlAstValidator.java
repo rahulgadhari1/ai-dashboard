@@ -101,20 +101,16 @@ public class AnalyticalSqlAstValidator {
             "(?i)\\b([a-z_][a-z0-9_]*)\\.([a-z_][a-z0-9_]*)\\s*(?:=|!=|<>|ilike|like)\\s*'[^']+'"
     );
 
-    private static final Set<String> DESCRIPTIVE_COL_SUFFIXES = Set.of(
-            "_name", "_title", "_label"
-    );
-
+    private static final Set<String> DESCRIPTIVE_COL_SUFFIXES = Set.of("_name", "_title", "_label");
     private static final Set<String> GENERIC_QUALIFIER_WORDS = Set.of(
             "name", "title", "label", "id", "code", "key", "type", "date", "time"
     );
-
     private static final Set<String> SQL_KEYWORDS_OR_SCHEMAS = Set.of(
             "public", "information_schema", "pg_catalog", "dbo", "sys",
             "select", "from", "where", "join", "on", "and", "or", "as", "case", "when", "then", "else", "end",
-            "group", "order", "having", "limit", "offset", "union", "intersect", "except", "left", "right", "inner", "outer", "full", "cross"
+            "group", "order", "having", "limit", "offset", "union", "intersect", "except",
+            "left", "right", "inner", "outer", "full", "cross"
     );
-
     private static final Set<String> NON_COLUMN_WORDS = Set.of(
             "select", "from", "where", "group", "by", "order", "having", "limit", "offset",
             "join", "inner", "left", "right", "full", "cross", "on", "using", "and", "or", "not",
@@ -128,7 +124,6 @@ public class AnalyticalSqlAstValidator {
     private static final Pattern JOIN_PATTERN = Pattern.compile("(?i)\\bjoin\\b");
     private static final Pattern AGGREGATE_PATTERN = Pattern.compile("(?i)\\b(sum|count|avg|min|max)\\s*\\(");
     private static final Pattern WINDOW_RANK_PATTERN = Pattern.compile("(?i)\\b(rank|dense_rank|row_number)\\s*\\(");
-
     private static final Pattern RANK_FILTER_PATTERN = Pattern.compile(
             "(?is).*\\b(limit|fetch)\\b.*|.*\\b[a-z0-9_]*(?:rank|rnk|row_num)[a-z0-9_]*\\s*(<=|<|=)\\s*\\d+.*"
     );
@@ -336,35 +331,25 @@ public class AnalyticalSqlAstValidator {
         Set<String> allowedBoundCols = new HashSet<>();
 
         for (var d : plan.dimensions()) {
-            if (d.businessTerm() != null) {
-                dimByTerm.put(norm(d.businessTerm()), d);
-            }
+            if (d.businessTerm() != null) dimByTerm.put(norm(d.businessTerm()), d);
             if (d.column() != null && !d.column().isBlank()) {
                 String colLower = d.column().toLowerCase(Locale.ROOT);
                 allowedBoundCols.add(colLower);
                 if (d.table() != null && !d.table().isBlank() && hasDescriptiveSuffix(colLower)) {
-                    descriptiveColsByTable
-                            .computeIfAbsent(d.table().toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>())
-                            .add(colLower);
+                    descriptiveColsByTable.computeIfAbsent(d.table().toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>()).add(colLower);
                 }
             }
         }
 
         Set<String> literalCols = new LinkedHashSet<>();
         Matcher m = FILTER_LITERAL_PREDICATE_PATTERN.matcher(sqlLower);
-        while (m.find()) {
-            literalCols.add(m.group(2).toLowerCase(Locale.ROOT));
-        }
-        if (literalCols.isEmpty()) {
-            return;
-        }
+        while (m.find()) literalCols.add(m.group(2).toLowerCase(Locale.ROOT));
+        if (literalCols.isEmpty()) return;
 
         if (plan.filters() != null && !plan.filters().isEmpty()) {
             for (var f : plan.filters()) {
                 ResolvedAnalyticalRequest.Binding bound = dimByTerm.get(norm(f.dimensionTerm()));
-                if (bound == null || bound.column() == null || bound.column().isBlank()) {
-                    continue;
-                }
+                if (bound == null || bound.column() == null || bound.column().isBlank()) continue;
                 String boundCol = bound.column().toLowerCase(Locale.ROOT);
                 for (String col : literalCols) {
                     if (!col.equals(boundCol) && !allowedBoundCols.contains(col) && hasDescriptiveSuffix(col)) {
@@ -376,24 +361,19 @@ public class AnalyticalSqlAstValidator {
         }
 
         Set<String> questionTokens = tokenizeWords(plan.originalQuestion());
-        if (questionTokens.isEmpty()) {
-            return;
-        }
+        if (questionTokens.isEmpty()) return;
 
         for (var d : plan.dimensions()) {
             if (d.table() == null || d.column() == null) continue;
             String tableLower = d.table().toLowerCase(Locale.ROOT);
             String boundCol = d.column().toLowerCase(Locale.ROOT);
             if (!hasDescriptiveSuffix(boundCol)) continue;
-
             Set<String> siblingDescriptiveCols = descriptiveColsByTable.getOrDefault(tableLower, Set.of());
             if (siblingDescriptiveCols.size() < 2) continue;
-
             Set<String> termTokens = tokenizeWords(d.businessTerm());
             boolean questionMentionsSpecificQualifier = termTokens.stream()
                     .anyMatch(tok -> !GENERIC_QUALIFIER_WORDS.contains(tok) && questionTokens.contains(tok));
             if (!questionMentionsSpecificQualifier) continue;
-
             for (String col : literalCols) {
                 if (!col.equals(boundCol) && siblingDescriptiveCols.contains(col)) {
                     errors.add("Filter column mismatch for '" + d.businessTerm()
@@ -404,19 +384,14 @@ public class AnalyticalSqlAstValidator {
     }
 
     private boolean hasDescriptiveSuffix(String colLower) {
-        for (String suffix : DESCRIPTIVE_COL_SUFFIXES) {
-            if (colLower.endsWith(suffix)) return true;
-        }
-        return false;
+        return DESCRIPTIVE_COL_SUFFIXES.stream().anyMatch(colLower::endsWith);
     }
 
     private Set<String> tokenizeWords(String text) {
         if (text == null || text.isBlank()) return Set.of();
         String[] parts = text.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", " ").trim().split("\\s+");
         Set<String> out = new LinkedHashSet<>();
-        for (String p : parts) {
-            if (!p.isBlank()) out.add(p);
-        }
+        for (String p : parts) if (!p.isBlank()) out.add(p);
         return out;
     }
 
@@ -428,9 +403,7 @@ public class AnalyticalSqlAstValidator {
             int closeParen = findMatchingCloseParen(sqlLower, openParen);
             if (closeParen <= openParen) continue;
             String inside = sqlLower.substring(openParen + 1, closeParen);
-            if (AGGREGATE_CALL_START.matcher(inside).find()) {
-                return true;
-            }
+            if (AGGREGATE_CALL_START.matcher(inside).find()) return true;
         }
         return false;
     }
@@ -573,18 +546,17 @@ public class AnalyticalSqlAstValidator {
     }
 
     private void extractCteProjectedColumns(String cteBody, Set<String> projectedCols, Set<String> cteStarOutputs, String cteName) {
-        Matcher selectFrom = Pattern.compile("(?is)^\\s*select\\b(.+?)\\bfrom\\b").matcher(cteBody);
-        if (!selectFrom.find()) return;
-        String list = selectFrom.group(1);
-        if (list.contains("*")) {
+        String selectList = findTopLevelSelectList(cteBody);
+        if (selectList == null) return;
+        if (selectList.contains("*")) {
             cteStarOutputs.add(cteName);
             return;
         }
         int depth = 0;
         StringBuilder current = new StringBuilder();
         List<String> items = new ArrayList<>();
-        for (int i = 0; i < list.length(); i++) {
-            char ch = list.charAt(i);
+        for (int i = 0; i < selectList.length(); i++) {
+            char ch = selectList.charAt(i);
             if (ch == '(') depth++;
             else if (ch == ')') depth = Math.max(0, depth - 1);
             if (ch == ',' && depth == 0) {
@@ -599,12 +571,44 @@ public class AnalyticalSqlAstValidator {
             String item = raw.trim();
             if (item.isEmpty()) continue;
             Matcher asAlias = Pattern.compile("(?is)^.+\\bas\\s+([a-z_][a-z0-9_]*)\\s*$").matcher(item);
-            if (asAlias.matches()) { projectedCols.add(asAlias.group(1).toLowerCase(Locale.ROOT)); continue; }
+            if (asAlias.matches()) {
+                projectedCols.add(asAlias.group(1).toLowerCase(Locale.ROOT));
+                continue;
+            }
             Matcher qualCol = Pattern.compile("(?is)^(?:[a-z_][a-z0-9_]*\\.)?([a-z_][a-z0-9_]*)\\s*$").matcher(item);
-            if (qualCol.matches()) { projectedCols.add(qualCol.group(1).toLowerCase(Locale.ROOT)); continue; }
+            if (qualCol.matches()) {
+                projectedCols.add(qualCol.group(1).toLowerCase(Locale.ROOT));
+                continue;
+            }
             Matcher implicitAlias = TOP_LEVEL_SELECT_ALIAS_PATTERN.matcher("x " + item);
             if (implicitAlias.find()) projectedCols.add(implicitAlias.group(1).toLowerCase(Locale.ROOT));
         }
+    }
+
+    @Nullable
+    private String findTopLevelSelectList(String body) {
+        String lower = body.toLowerCase(Locale.ROOT);
+        int selectIdx = lower.indexOf("select");
+        if (selectIdx < 0) return null;
+        int start = selectIdx + 6;
+        int depth = 0;
+        for (int i = start; i < body.length() - 3; i++) {
+            char ch = body.charAt(i);
+            if (ch == '(') depth++;
+            else if (ch == ')') depth = Math.max(0, depth - 1);
+            else if (depth == 0 && regionMatchesWord(body, i, "from")) {
+                return body.substring(start, i);
+            }
+        }
+        return null;
+    }
+
+    private boolean regionMatchesWord(String text, int index, String word) {
+        int end = index + word.length();
+        if (end > text.length() || !text.regionMatches(true, index, word, 0, word.length())) return false;
+        boolean prevOk = index == 0 || (!Character.isLetterOrDigit(text.charAt(index - 1)) && text.charAt(index - 1) != '_');
+        boolean nextOk = end == text.length() || (!Character.isLetterOrDigit(text.charAt(end)) && text.charAt(end) != '_');
+        return prevOk && nextOk;
     }
 
     private Set<String> collectDeclaredAliases(String sqlSlice) {
@@ -659,9 +663,7 @@ public class AnalyticalSqlAstValidator {
                 if (SQL_KEYWORDS_OR_SCHEMAS.contains(src)) continue;
                 sourcesInBlock.add(src);
                 aliasesInBlock.add(alias);
-                if (cteOutputColumns.containsKey(src)) {
-                    referencesCte = true;
-                }
+                if (cteOutputColumns.containsKey(src)) referencesCte = true;
                 if (tableColumns.containsKey(src)) allowedInBlock.addAll(tableColumns.get(src));
                 else if (cteOutputColumns.containsKey(src) && !cteOutputColumns.get(src).isEmpty()) allowedInBlock.addAll(cteOutputColumns.get(src));
                 else allKnown = false;
