@@ -2,10 +2,14 @@ package com.bayer.ai.aidashboard.service;
 
 import com.bayer.ai.aidashboard.Exception.AnalyticalClarificationException;
 import com.bayer.ai.aidashboard.adaptive.SqlLearningRepository;
+import com.bayer.ai.aidashboard.agent.AutonomousSqlAgentService;
+import com.bayer.ai.aidashboard.agent.AutonomousSqlAgentService.AgentRunResult;
+import com.bayer.ai.aidashboard.agent.AutonomousSqlAgentService.ResolutionMode;
 import com.bayer.ai.aidashboard.model.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -13,39 +17,39 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class AgentService {
-    private static final long DISCOVERY_CACHE_TTL_SEC = 120L;
-    private static final Pattern FILE_INTENT_PATTERN = Pattern.compile(
-            "(?i)\\b(file|files|download|csv|xlsx|xls|pdf|parquet|sheet|workbook|export|attachment)\\b"
-    );
-
-    private record DiscoveryCacheEntry(List<DiscoveryResult> results, long expiresAtSec) {}
 
     private final QueryIntentService queryIntentService;
-    private final SourceDiscoveryService sourceDiscoveryService;
-    private final SqlAgentService sqlAgentService;
-    private final FileAnalyticsAdapter fileAnalyticsAdapter;
+    private final AutonomousSqlAgentService autonomousSqlAgentService;
     private final VisualizationDecisionEngine visualizationDecisionEngine;
     private final InsightGeneratorService insightGeneratorService;
     private final KpiGeneratorService kpiGeneratorService;
     private final LocalFileConnector localFileConnector;
-    private final JdbcTemplate jdbcTemplate;
-    private final FileResolutionService fileResolutionService;
     private final LayoutAgentService layoutAgentService;
     private final DashboardSummaryBuilder summaryBuilder;
     private final DashboardDataAssembler dataAssembler;
     private final SqlLearningRepository sqlLearningRepository;
+    private final ObjectMapper objectMapper;
 
-    private final Map<String, DiscoveryCacheEntry> discoveryCache = new ConcurrentHashMap<>();
+    @Value("${dashboard.adaptive.default-connection:default}")
+    private String defaultConnectionId;
+
+    @Value("${dashboard.temporal.display-zone:}")
+    private String displayZoneOverride;
 
     public DashboardResponse analyze(String prompt) {
         long startNs = System.nanoTime();
@@ -53,92 +57,201 @@ public class AgentService {
             if (prompt == null || prompt.isBlank()) {
                 return message(prompt, "Question is empty", "ERROR");
             }
-            QueryIntent intent = queryIntentService.detect(prompt);
-            long discStart = System.nanoTime();
-            List<DiscoveryResult> sources = discoverCached(prompt);
-            long discMs = elapsedMs(discStart);
 
-            boolean hasFileDiscoveryMatch = sources.stream()
-                    .anyMatch(x -> "FILE".equalsIgnoreCase(x.getSource()));
+            AgentRunResult runResult = autonomousSqlAgentService.runFull(
+                    UUID.randomUUID().toString(),
+                    defaultConnectionId,
+                    prompt
+            );
 
-            if (sourceDiscoveryService.isExplicitFileRequest(prompt)
-                    || FILE_INTENT_PATTERN.matcher(prompt).find()
-                    || hasFileDiscoveryMatch) {
-                String p = prompt.toLowerCase(Locale.ROOT);
-                if (p.contains("analyze") || p.contains("analyse") || p.contains("profile") || p.contains("summarize")) {
-                    DiscoveryResult file = sources.stream()
-                            .filter(x -> "FILE".equalsIgnoreCase(x.getSource()))
-                            .findFirst()
-                            .orElse(null);
-                    if (file == null || file.getPath() == null) {
-                        return message(prompt, "No matching file", "ERROR");
-                    }
-                    return analyzeFile(prompt, intent, file);
-                }
-                DashboardResponse fileResp = fileSearch(prompt);
-                log.info("File search completed. discoveryMs={}, totalMs={}, files={}",
-                        discMs, elapsedMs(startNs), fileResp.getRecordCount());
-                return fileResp;
-            }
-            DashboardResponse response = database(prompt, intent);
-            log.info("Analysis completed. discoveryMs={}, totalMs={}, records={}",
-                    discMs, elapsedMs(startNs), response.getRecordCount());
-            return response;
+            return buildDashboard(prompt, runResult, startNs);
         } catch (AnalyticalClarificationException ex) {
             return message(prompt, ex.getMessage(), "CLARIFICATION");
         } catch (Exception ex) {
-            String sqlState = findSqlState(ex);
-            log.error("Analysis failed for prompt='{}' after {} ms [SQLSTATE={}]: {}",
-                    prompt, elapsedMs(startNs), sqlState == null ? "N/A" : sqlState, ex.getMessage(), ex);
-            String baseDetail = (ex.getMessage() == null || ex.getMessage().isBlank())
-                    ? ex.getClass().getSimpleName()
-                    : ex.getMessage();
-            String detail = sqlState == null ? baseDetail : "[SQLSTATE=" + sqlState + "] " + baseDetail;
-            return message(prompt, detail, "ERROR");
+            return handleAnalysisException(prompt, startNs, ex);
         }
     }
 
-    private List<DiscoveryResult> discoverCached(String prompt) {
-        String key = prompt.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
-        long now = Instant.now().getEpochSecond();
-        DiscoveryCacheEntry entry = discoveryCache.get(key);
-        if (entry != null && now < entry.expiresAtSec()) {
-            return entry.results();
-        }
-        List<DiscoveryResult> discovered = sourceDiscoveryService.discover(prompt);
-        discoveryCache.put(key, new DiscoveryCacheEntry(discovered, now + DISCOVERY_CACHE_TTL_SEC));
-        return discovered;
-    }
-
-    private DashboardResponse database(String prompt, QueryIntent intent) {
-        String sql;
-        long sqlStart = System.nanoTime();
+    public DashboardResponse buildDashboard(String prompt, AgentRunResult runResult) {
+        long startNs = System.nanoTime();
         try {
-            sql = sqlAgentService.generateSql(prompt);
-        } catch (RuntimeException ex) {
-            AnalyticalClarificationException clarification = findClarification(ex);
-            if (clarification != null) {
-                throw clarification;
+            if (prompt == null || prompt.isBlank()) {
+                return message(prompt, "Question is empty", "ERROR");
             }
-            if (ex.getMessage() != null && ex.getMessage().startsWith("Unresolved analytical requirements:")) {
-                throw new AnalyticalClarificationException(ex.getMessage());
+            if (runResult == null) {
+                return message(prompt, "Agent run result is missing", "ERROR");
             }
-            throw ex;
+            return buildDashboard(prompt, runResult, startNs);
+        } catch (AnalyticalClarificationException ex) {
+            return message(prompt, ex.getMessage(), "CLARIFICATION");
+        } catch (Exception ex) {
+            return handleAnalysisException(prompt, startNs, ex);
         }
-        long sqlMs = elapsedMs(sqlStart);
+    }
 
-        if (sql == null || sql.isBlank()) {
-            throw new IllegalStateException("Generated SQL query is empty");
+    private DashboardResponse buildDashboard(String prompt, AgentRunResult runResult, long startNs) {
+        QueryIntent intent = queryIntentService.detect(prompt);
+
+        if (runResult.mode() == ResolutionMode.ABSTAIN) {
+            String reason = runResult.context().history().isEmpty()
+                    ? "Agent abstained from answering"
+                    : Objects.toString(
+                    runResult.context().history().get(runResult.context().history().size() - 1).observation(),
+                    "Agent abstained from answering"
+            );
+            return message(prompt, reason, "CLARIFICATION");
         }
 
-        long queryStart = System.nanoTime();
-        var data = jdbcTemplate.queryForList(sql);
-        long queryMs = elapsedMs(queryStart);
-        log.info("SQL pipeline timings. sqlGenMs={}, jdbcMs={}, rows={}",
-                sqlMs, queryMs, data == null ? 0 : data.size());
+        if (runResult.mode() == ResolutionMode.FILE_SEARCH) {
+            return fileSearchFromPaths(prompt, runResult.resolvedPath());
+        }
 
-        markExecutedApprovedSafely(prompt, sql, data);
-        return dashboard(prompt, intent, data, sql);
+        List rows = normalizeTemporalRows(parseRows(runResult.rawPayloadJson()));
+        if (runResult.mode() == ResolutionMode.FILE_ANALYSIS) {
+            String sourceLabel = "LOCAL_FILE : " + Objects.toString(runResult.resolvedPath(), "unknown");
+            return dashboard(prompt, intent, rows, sourceLabel);
+        }
+
+        String sql = runResult.context().finalSql();
+        markExecutedApprovedSafely(prompt, sql, rows);
+        DashboardResponse response = dashboard(prompt, intent, rows, sql);
+        log.info("Agent analysis completed. steps={}, totalMs={}, records={}",
+                runResult.context().history().size(), elapsedMs(startNs), response.getRecordCount());
+        return response;
+    }
+
+    private List normalizeTemporalRows(List rawRows) {
+        if (rawRows == null || rawRows.isEmpty()) {
+            return Collections.emptyList();
+        }
+        ZoneId zone = resolveDisplayZone();
+        List<Object> normalized = new ArrayList<>(rawRows.size());
+        for (Object item : rawRows) {
+            if (!(item instanceof Map<?, ?> rowMap)) {
+                normalized.add(item);
+                continue;
+            }
+            Map<Object, Object> copy = new LinkedHashMap<>(rowMap.size());
+            for (Map.Entry<?, ?> entry : rowMap.entrySet()) {
+                copy.put(entry.getKey(), normalizeTemporalValue(entry.getValue(), zone));
+            }
+            normalized.add(copy);
+        }
+        return normalized;
+    }
+
+    private Object normalizeTemporalValue(Object value, ZoneId zone) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Timestamp ts) {
+            ZonedDateTime zdt = ts.toInstant().atZone(zone);
+            return isBucketMidnight(zdt) ? zdt.toLocalDate().toString() : value;
+        }
+        if (value instanceof Instant instant) {
+            ZonedDateTime zdt = instant.atZone(zone);
+            return isBucketMidnight(zdt) ? zdt.toLocalDate().toString() : value;
+        }
+        if (value instanceof OffsetDateTime odt) {
+            ZonedDateTime zdt = odt.atZoneSameInstant(zone);
+            return isBucketMidnight(zdt) ? zdt.toLocalDate().toString() : value;
+        }
+        if (value instanceof ZonedDateTime zdt) {
+            ZonedDateTime converted = zdt.withZoneSameInstant(zone);
+            return isBucketMidnight(converted) ? converted.toLocalDate().toString() : value;
+        }
+        if (value instanceof String str) {
+            String trimmed = str.trim();
+            if (trimmed.matches("^\\d{4}-\\d{2}-\\d{2}T.*(?:Z|[+-]\\d{2}:?\\d{2})$")) {
+                try {
+                    ZonedDateTime zdt = OffsetDateTime.parse(trimmed).atZoneSameInstant(zone);
+                    if (isBucketMidnight(zdt)) {
+                        return zdt.toLocalDate().toString();
+                    }
+                } catch (DateTimeParseException ignored) {
+                    try {
+                        ZonedDateTime zdt = Instant.parse(trimmed).atZone(zone);
+                        if (isBucketMidnight(zdt)) {
+                            return zdt.toLocalDate().toString();
+                        }
+                    } catch (DateTimeParseException ignoredAgain) {
+                        return value;
+                    }
+                }
+            }
+        }
+        return value;
+    }
+
+    private boolean isBucketMidnight(ZonedDateTime zdt) {
+        LocalTime t = zdt.toLocalTime();
+        return t.equals(LocalTime.MIDNIGHT);
+    }
+
+    private ZoneId resolveDisplayZone() {
+        if (displayZoneOverride != null && !displayZoneOverride.isBlank()) {
+            try {
+                return ZoneId.of(displayZoneOverride.trim());
+            } catch (Exception ex) {
+                log.debug("Invalid dashboard.temporal.display-zone='{}', falling back to system default", displayZoneOverride);
+            }
+        }
+        return ZoneId.systemDefault();
+    }
+
+    private DashboardResponse handleAnalysisException(String prompt, long startNs, Exception ex) {
+        String sqlState = findSqlState(ex);
+        log.error("Agent analysis failed for prompt='{}' after {} ms [SQLSTATE={}]: {}",
+                prompt, elapsedMs(startNs), sqlState == null ? "N/A" : sqlState, ex.getMessage(), ex);
+        String baseDetail = (ex.getMessage() == null || ex.getMessage().isBlank())
+                ? ex.getClass().getSimpleName()
+                : ex.getMessage();
+        String detail = sqlState == null ? baseDetail : "[SQLSTATE=" + sqlState + "] " + baseDetail;
+        return message(prompt, detail, "ERROR");
+    }
+
+    private List parseRows(String json) {
+        if (json == null || json.isBlank()) {
+            return Collections.emptyList();
+        }
+        try {
+            return objectMapper.readValue(json, List.class);
+        } catch (Exception ex) {
+            return Collections.emptyList();
+        }
+    }
+
+    private DashboardResponse fileSearchFromPaths(String prompt, String rawPaths) {
+        if (rawPaths == null || rawPaths.isBlank() || rawPaths.startsWith("NO_")) {
+            return message(prompt, "No matching file found", "FILE");
+        }
+        List<FileWidgetItem> files = Arrays.stream(rawPaths.split("\\R"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .map(Path::of)
+                .flatMap(p -> localFileConnector.searchByExactFileName(p.getFileName().toString()).stream())
+                .map(this::fileItem)
+                .toList();
+
+        Widget widget = new Widget();
+        widget.setType("file");
+        widget.setTitle("Available Files");
+        widget.setFiles(files);
+
+        return DashboardResponse.builder()
+                .prompt(prompt)
+                .sql("LOCAL_FILE_SEARCH")
+                .chartType("FILE")
+                .recordCount(files.size())
+                .records(Collections.emptyList())
+                .insights(List.of(files.size() + " matching file(s) found"))
+                .kpis(Collections.emptyMap())
+                .files(files)
+                .widget(widget)
+                .widgets(List.of(widget))
+                .layout(null)
+                .datasets(Collections.emptyMap())
+                .build();
     }
 
     private String findSqlState(Throwable ex) {
@@ -162,7 +275,6 @@ public class AgentService {
         }
         try {
             sqlLearningRepository.markExecutedApproved(prompt, sql);
-            log.debug("Promoted executed SQL to APPROVED. rows={}, prompt='{}'", rowCount, prompt);
         } catch (RuntimeException ex) {
             log.warn("Could not mark executed SQL as APPROVED: {}", ex.getMessage());
         }
@@ -172,39 +284,23 @@ public class AgentService {
         if (sql == null || sql.isBlank() || data == null || data.isEmpty()) {
             return false;
         }
-
         String lowerPrompt = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
         String lowerSql = sql.toLowerCase(Locale.ROOT);
-
         for (Object item : data) {
-            if (!(item instanceof Map row)) {
-                continue;
-            }
+            if (!(item instanceof Map row)) continue;
             for (Object val : row.values()) {
-                if (val instanceof Double d && (d.isNaN() || d.isInfinite())) {
-                    return false;
-                }
-                if (val instanceof Float f && (f.isNaN() || f.isInfinite())) {
-                    return false;
-                }
+                if (val instanceof Double d && (d.isNaN() || d.isInfinite())) return false;
+                if (val instanceof Float f && (f.isNaN() || f.isInfinite())) return false;
             }
         }
-
-        boolean looksLikeShareOrPct = lowerPrompt.contains("contribution")
-                || lowerPrompt.contains("share")
-                || lowerPrompt.contains("percentage")
-                || lowerPrompt.contains("percent")
-                || lowerSql.contains("contribution")
-                || lowerSql.contains("share")
-                || lowerSql.contains("pct")
-                || lowerSql.contains("percentage");
-
+        boolean looksLikeShareOrPct = lowerPrompt.contains("contribution") || lowerPrompt.contains("share")
+                || lowerPrompt.contains("percentage") || lowerPrompt.contains("percent")
+                || lowerSql.contains("contribution") || lowerSql.contains("share")
+                || lowerSql.contains("pct") || lowerSql.contains("percentage");
         if (looksLikeShareOrPct && data.size() > 1) {
             Set<String> candidateCols = new LinkedHashSet<>();
             for (Object item : data) {
-                if (!(item instanceof Map row)) {
-                    continue;
-                }
+                if (!(item instanceof Map row)) continue;
                 for (Object keyObj : row.keySet()) {
                     String col = String.valueOf(keyObj).toLowerCase(Locale.ROOT);
                     if (col.contains("pct") || col.contains("percent") || col.contains("share") || col.contains("contribution")) {
@@ -212,25 +308,17 @@ public class AgentService {
                     }
                 }
             }
-
             for (String col : candidateCols) {
                 int nonNullCount = 0;
                 int allHundredCount = 0;
                 for (Object item : data) {
-                    if (!(item instanceof Map row)) {
-                        continue;
-                    }
+                    if (!(item instanceof Map row)) continue;
                     Object raw = row.get(col);
-                    if (raw == null) {
-                        continue;
-                    }
+                    if (raw == null) continue;
                     BigDecimal bd = toBigDecimalOrNull(raw);
-                    if (bd == null) {
-                        continue;
-                    }
+                    if (bd == null) continue;
                     nonNullCount++;
-                    if (bd.compareTo(BigDecimal.valueOf(100)) == 0
-                            || bd.compareTo(BigDecimal.valueOf(100.0)) == 0) {
+                    if (bd.compareTo(BigDecimal.valueOf(100)) == 0 || bd.compareTo(BigDecimal.valueOf(100.0)) == 0) {
                         allHundredCount++;
                     }
                 }
@@ -239,17 +327,12 @@ public class AgentService {
                 }
             }
         }
-
         return true;
     }
 
     private BigDecimal toBigDecimalOrNull(Object value) {
-        if (value instanceof BigDecimal bd) {
-            return bd;
-        }
-        if (value instanceof Number n) {
-            return BigDecimal.valueOf(n.doubleValue());
-        }
+        if (value instanceof BigDecimal bd) return bd;
+        if (value instanceof Number n) return BigDecimal.valueOf(n.doubleValue());
         try {
             return new BigDecimal(String.valueOf(value).trim());
         } catch (NumberFormatException ex) {
@@ -257,25 +340,10 @@ public class AgentService {
         }
     }
 
-    private AnalyticalClarificationException findClarification(Throwable ex) {
-        for (Throwable t = ex; t != null; t = t.getCause()) {
-            if (t instanceof AnalyticalClarificationException a) {
-                return a;
-            }
-        }
-        return null;
-    }
-
-    private DashboardResponse analyzeFile(String prompt, QueryIntent intent, DiscoveryResult file) {
-        var data = fileAnalyticsAdapter.read(file.getPath());
-        return dashboard(prompt, intent, data, "LOCAL_FILE : " + file.getPath());
-    }
-
     private DashboardResponse dashboard(String prompt, QueryIntent intent, List data, String sql) {
         List safeData = data == null ? Collections.emptyList() : data;
         if (safeData.isEmpty()) {
-            log.info("No records returned for prompt='{}'. Returning MESSAGE empty-state response.", prompt);
-            String emptyMsg = "No matching records were found for the current filters or date range. Try widening the date window or checking the data horizon.";
+            String emptyMsg = "No matching records were found for the current filters or date range.";
             return DashboardResponse.builder()
                     .prompt(prompt)
                     .sql(sql)
@@ -306,8 +374,6 @@ public class AgentService {
         if (assembledChartType instanceof String s && !s.isBlank()) {
             resolvedChartType = s;
         }
-        log.info("Resolved chartType={} for prompt='{}', records={}",
-                resolvedChartType, prompt, safeData.size());
 
         return DashboardResponse.builder()
                 .prompt(prompt)
@@ -322,38 +388,6 @@ public class AgentService {
                 .datasets(datasets)
                 .widget(null)
                 .widgets(Collections.emptyList())
-                .build();
-    }
-
-    private DashboardResponse fileSearch(String prompt) {
-        List<String> available = localFileConnector.listAvailableFiles();
-        if (available.isEmpty()) {
-            return message(prompt, "No files available", "FILE");
-        }
-        String resolved = fileResolutionService.resolveFile(prompt, available);
-        if (resolved == null || resolved.isBlank() || "NONE".equalsIgnoreCase(resolved)) {
-            return message(prompt, "No matching file found", "FILE");
-        }
-        List<FileWidgetItem> files = localFileConnector.searchByExactFileName(resolved).stream()
-                .map(this::fileItem)
-                .toList();
-        Widget widget = new Widget();
-        widget.setType("file");
-        widget.setTitle("Available Files");
-        widget.setFiles(files);
-        return DashboardResponse.builder()
-                .prompt(prompt)
-                .sql("LOCAL_FILE_SEARCH")
-                .chartType("FILE")
-                .recordCount(files.size())
-                .records(Collections.emptyList())
-                .insights(List.of(files.size() + " matching file(s) found"))
-                .kpis(Collections.emptyMap())
-                .files(files)
-                .widget(widget)
-                .widgets(List.of(widget))
-                .layout(null)
-                .datasets(Collections.emptyMap())
                 .build();
     }
 

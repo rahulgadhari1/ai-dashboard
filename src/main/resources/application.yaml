@@ -25,8 +25,9 @@ spring:
         options:
           model: dashboard-agent
           temperature: 0.0
-          num-ctx: 8192
-          num-predict: 768
+          num-ctx: 4096
+          num-predict: 384
+          keep-alive: 30m
 
     mcp:
       server:
@@ -47,6 +48,14 @@ logging:
     org.hibernate.SQL: WARN
     com.bayer.ai.aidashboard: DEBUG
     com.bayer.ai.aidashboard.adaptive: DEBUG
+
+agent:
+  sql:
+    max-steps: 6
+    auto-execute-on-valid: true
+    decision-cache-max-size: 512
+    lesson-recall-limit: 1
+    skip-layout-llm-when-cached: true
 
 dashboard:
   semantic:

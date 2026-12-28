@@ -105,6 +105,11 @@ public class AnalyticalSqlAstValidator {
     private static final Set<String> GENERIC_QUALIFIER_WORDS = Set.of(
             "name", "title", "label", "id", "code", "key", "type", "date", "time"
     );
+    private static final Set<String> TEMPORAL_CONCEPT_TOKENS = Set.of(
+            "time", "date", "month", "monthly", "year", "yearly",
+            "quarter", "quarterly", "week", "weekly", "day", "daily",
+            "bucket", "period", "granularity"
+    );
     private static final Set<String> SQL_KEYWORDS_OR_SCHEMAS = Set.of(
             "public", "information_schema", "pg_catalog", "dbo", "sys",
             "select", "from", "where", "join", "on", "and", "or", "as", "case", "when", "then", "else", "end",
@@ -239,7 +244,8 @@ public class AnalyticalSqlAstValidator {
                 if (column != null && (containsIdentifier(groupSql, column) || containsIdentifier(fullSqlLower, column))) {
                     continue;
                 }
-                if (isTemporalTerm(term) && (hasTimeBucket || !requiresTimeBucketing)) {
+                if ((isTemporalTerm(term) || isTemporalConcept(term))
+                        && (hasTimeBucket || hasTemporalSignal || !requiresTimeBucketing)) {
                     continue;
                 }
                 String normTerm = norm(term).replace(' ', '_');
@@ -266,7 +272,7 @@ public class AnalyticalSqlAstValidator {
                         && t.granularity() != null
                         && !"NONE".equalsIgnoreCase(t.granularity());
                 boolean hasGranularityBucket = requiresBucket && hasTimeBucket;
-                boolean syntheticTemporalTerm = isTemporalTerm(t.dimensionTerm());
+                boolean syntheticTemporalTerm = isTemporalTerm(t.dimensionTerm()) || isTemporalConcept(t.dimensionTerm());
                 if (column != null) {
                     if (!containsIdentifier(fullSqlLower, column) && !hasGranularityBucket && !hasTemporalSignal) {
                         errors.add("Missing time dimension: " + t.dimensionTerm());
@@ -733,6 +739,15 @@ public class AnalyticalSqlAstValidator {
         return n.equals("time") || n.equals("date") || n.equals("month") || n.equals("monthly")
                 || n.equals("year") || n.equals("yearly") || n.equals("quarter") || n.equals("quarterly")
                 || n.equals("week") || n.equals("weekly") || n.equals("day") || n.equals("daily");
+    }
+
+    private boolean isTemporalConcept(String term) {
+        Set<String> tokens = tokenizeWords(term);
+        if (tokens.isEmpty()) return false;
+        for (String tok : tokens) {
+            if (TEMPORAL_CONCEPT_TOKENS.contains(tok)) return true;
+        }
+        return false;
     }
 
     private boolean containsIdentifier(String sql, String identifier) {

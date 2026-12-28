@@ -17,10 +17,7 @@ public class AgentController {
     }
 
     @PostMapping
-    public DashboardResponse process(
-            @RequestBody ChatRequest request) {
-
-        return agentService.analyze(
-                request.getMessage());
+    public DashboardResponse process(@RequestBody ChatRequest request) {
+        return agentService.analyze(request.getMessage());
     }
 }
