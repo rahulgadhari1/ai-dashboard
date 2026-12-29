@@ -54,11 +54,16 @@ public class GenericExpressionResolutionService {
                 repository.approvedUnique(connectionId, fingerprint);
 
         Map<String, GenericExpressionDefinitionRepository.Definition> approved = new LinkedHashMap<>();
+        Map<String, GenericExpressionDefinitionRepository.Definition> approvedByCanonical = new LinkedHashMap<>();
         if (rawApproved != null) {
             for (var entry : rawApproved.entrySet()) {
                 String normKey = normalize(entry.getKey());
                 if (!normKey.isBlank()) {
                     approved.putIfAbsent(normKey, entry.getValue());
+                    String canonical = canonicalTerm(normKey);
+                    if (!canonical.isBlank()) {
+                        approvedByCanonical.putIfAbsent(canonical, entry.getValue());
+                    }
                 }
             }
         }
@@ -78,6 +83,9 @@ public class GenericExpressionResolutionService {
                     continue;
                 }
                 var definition = approved.get(key);
+                if (definition == null) {
+                    definition = approvedByCanonical.get(canonicalTerm(key));
+                }
                 if (definition == null) {
                     missing.add(term + " (no approved expression)");
                     continue;
@@ -116,6 +124,7 @@ public class GenericExpressionResolutionService {
             String normTerm = normalize(binding.businessTerm());
             if (!normTerm.isBlank()) {
                 allowedOperandTerms.add(normTerm);
+                allowedOperandTerms.add(canonicalTerm(normTerm));
                 String colKey = physicalKey(binding);
                 if (!colKey.isBlank()) {
                     termsByPhysicalColumn.computeIfAbsent(colKey, k -> new HashSet<>()).add(normTerm);
@@ -141,9 +150,15 @@ public class GenericExpressionResolutionService {
             if (normRef.isBlank() || expanded.contains(normRef)) {
                 continue;
             }
+            String canonRef = canonicalTerm(normRef);
+            if (expanded.contains(canonRef)) {
+                expanded.add(normRef);
+                continue;
+            }
             for (String colKey : termsByPhysicalColumn.keySet()) {
                 String colName = colKey.contains(".") ? colKey.substring(colKey.lastIndexOf('.') + 1) : colKey;
-                if (!colName.isBlank() && normalize(colName).equals(normRef)) {
+                if (!colName.isBlank()
+                        && (normalize(colName).equals(normRef) || canonicalTerm(colName).equals(canonRef))) {
                     expanded.add(normRef);
                     break;
                 }
@@ -183,5 +198,24 @@ public class GenericExpressionResolutionService {
 
     private String normalize(String term) {
         return term == null ? "" : term.strip().toLowerCase(Locale.ROOT);
+    }
+
+    private String canonicalTerm(String term) {
+        String norm = normalize(term).replaceAll("[^a-z0-9]+", " ").trim();
+        if (norm.isEmpty()) {
+            return "";
+        }
+        String[] parts = norm.split("\\s+");
+        List<String> out = new ArrayList<>(parts.length);
+        for (String p : parts) {
+            if (p.endsWith("ies") && p.length() > 4) {
+                out.add(p.substring(0, p.length() - 3) + "y");
+            } else if (p.endsWith("s") && !p.endsWith("ss") && p.length() > 3) {
+                out.add(p.substring(0, p.length() - 1));
+            } else {
+                out.add(p);
+            }
+        }
+        return String.join("_", out);
     }
 }

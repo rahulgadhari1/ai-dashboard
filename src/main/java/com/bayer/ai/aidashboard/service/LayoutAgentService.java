@@ -37,6 +37,10 @@ public class LayoutAgentService {
             "rate", "ratio", "ctr", "roas", "roi", "pct", "percent", "share", "contribution"
     );
 
+    private static final Set<String> CONTRIBUTION_QUESTION_TOKENS = Set.of(
+            "contribution", "share", "breakdown", "composition", "split", "proportion"
+    );
+
     public DashboardLayout generateLayout(String question, DashboardSummary summary) {
         log.info("Generating dashboard layout for question='{}'", question);
         List<String> recommended = toStringList(
@@ -100,6 +104,7 @@ public class LayoutAgentService {
                 ? Collections.emptyList()
                 : summary.getColumns();
         List<String> measures = new ArrayList<>();
+        List<String> shareMeasures = new ArrayList<>();
         List<String> dims = new ArrayList<>();
         List<String> allColNames = new ArrayList<>();
         String time = null;
@@ -108,15 +113,18 @@ public class LayoutAgentService {
             if (col == null || col.getName() == null) {
                 continue;
             }
-            allColNames.add(col.getName());
+            String colName = col.getName();
+            allColNames.add(colName);
             if (ColumnSemanticRules.isMeasure(col)) {
-                measures.add(col.getName());
+                measures.add(colName);
+            } else if (isNumericColumn(col) && isRatioOrRateField(colName)) {
+                shareMeasures.add(colName);
             }
             if ("DIMENSION".equalsIgnoreCase(col.getRole()) || "TIME".equalsIgnoreCase(col.getRole())) {
-                dims.add(col.getName());
+                dims.add(colName);
             }
             if (time == null && ColumnSemanticRules.isTimeDimension(col)) {
-                time = col.getName();
+                time = colName;
             }
         }
 
@@ -124,8 +132,15 @@ public class LayoutAgentService {
                 .filter(m -> !ColumnSemanticRules.isNonAdditive(m) && !isRatioOrRateField(m))
                 .toList();
 
-        log.debug("Layout metadata resolved: measures={}, additiveMeasures={}, dims={}, time={}",
-                measures, additiveMeasures, dims, time);
+        List<String> plottableMeasures = !additiveMeasures.isEmpty()
+                ? additiveMeasures
+                : (!measures.isEmpty() ? measures : shareMeasures);
+
+        boolean contributionIntent = isContributionContext(question, summary);
+        boolean singleRowResult = summary != null && summary.getRowCount() <= 1;
+
+        log.debug("Layout metadata resolved: measures={}, shareMeasures={}, additiveMeasures={}, dims={}, time={}, contributionIntent={}",
+                measures, shareMeasures, additiveMeasures, dims, time, contributionIntent);
 
         List<WidgetDefinition> valid = new ArrayList<>();
         for (WidgetDefinition w : layout.getWidgets()) {
@@ -167,7 +182,11 @@ public class LayoutAgentService {
                     w.setColumns(filtered);
                 }
             } else if (CHARTS.contains(type)) {
-                List<String> chartMeasures = additiveMeasures.isEmpty() ? measures : additiveMeasures;
+                if (singleRowResult && "TREEMAP".equals(type)) {
+                    log.debug("Skipping redundant single-row TREEMAP widget");
+                    continue;
+                }
+                List<String> chartMeasures = resolveChartMeasures(type, contributionIntent, additiveMeasures, measures, shareMeasures);
                 if (!configureChart(w, question, chartMeasures, dims, time)) {
                     log.debug("Dropping invalid chart widget of type='{}'", type);
                     continue;
@@ -178,7 +197,9 @@ public class LayoutAgentService {
             }
 
             if (w.getTitle() == null || w.getTitle().isBlank()) {
-                w.setTitle(type.replace('_', ' '));
+                w.setTitle("KPI_CARD".equals(type) && w.getValueField() != null
+                        ? prettyName(w.getValueField())
+                        : type.replace('_', ' '));
             }
             valid.add(w);
         }
@@ -187,16 +208,24 @@ public class LayoutAgentService {
 
         boolean hasChart = valid.stream().anyMatch(w -> CHARTS.contains(w.getType()));
         if (!hasChart) {
-            List<String> chartMeasures = additiveMeasures.isEmpty() ? measures : additiveMeasures;
+            List<String> fallbackOrder = new ArrayList<>();
+            if (contributionIntent && !shareMeasures.isEmpty() && !dims.isEmpty()) {
+                fallbackOrder.add("DONUT_CHART");
+                fallbackOrder.add("PIE_CHART");
+            }
             for (String type : recommended) {
                 String upper = type.toUpperCase(Locale.ROOT);
-                if (!CHARTS.contains(upper)) {
-                    continue;
+                if (CHARTS.contains(upper) && !fallbackOrder.contains(upper)) {
+                    fallbackOrder.add(upper);
                 }
+            }
+
+            for (String upper : fallbackOrder) {
                 WidgetDefinition w = new WidgetDefinition();
                 w.setType(upper);
                 w.setTitle(upper.replace('_', ' '));
                 w.setDataSource("tableData");
+                List<String> chartMeasures = resolveChartMeasures(upper, contributionIntent, additiveMeasures, measures, shareMeasures);
                 if (configureChart(w, question, chartMeasures, dims, time)) {
                     valid.add(w);
                     log.info("Added fallback chart widget of type='{}'", upper);
@@ -215,7 +244,7 @@ public class LayoutAgentService {
             if (!exists) {
                 WidgetDefinition w = new WidgetDefinition();
                 w.setType("KPI_CARD");
-                w.setTitle(m.replace('_', ' '));
+                w.setTitle(prettyName(m));
                 w.setDataSource("tableData");
                 w.setValueField(m);
                 w.setAggregation("SUM");
@@ -244,8 +273,62 @@ public class LayoutAgentService {
             w.setWidgetId("widget_" + (idx++));
         }
 
-        log.info("Completed layout generation for question='{}' with {} valid widget(s)", question, valid.size());
+        log.info("Completed layout generation for question='{}' with {} valid widget(s) (plottableMeasures={})",
+                question, valid.size(), plottableMeasures);
         return layout;
+    }
+
+    private String prettyName(String column) {
+        if (column == null || column.isBlank()) {
+            return "Metric";
+        }
+        String spaced = column.replace('_', ' ').trim();
+        return Character.toUpperCase(spaced.charAt(0)) + spaced.substring(1);
+    }
+
+    private List<String> resolveChartMeasures(
+            String chartType,
+            boolean contributionIntent,
+            List<String> additiveMeasures,
+            List<String> measures,
+            List<String> shareMeasures
+    ) {
+        if (!additiveMeasures.isEmpty()) {
+            return additiveMeasures;
+        }
+        if ((contributionIntent || SINGLE_MEASURE_CHARTS.contains(chartType)) && !shareMeasures.isEmpty()) {
+            return shareMeasures;
+        }
+        return measures.isEmpty() ? shareMeasures : measures;
+    }
+
+    private boolean isNumericColumn(ColumnMetadata col) {
+        String type = col.getType();
+        if (type == null) {
+            return false;
+        }
+        String upper = type.toUpperCase(Locale.ROOT);
+        return upper.contains("NUM") || upper.contains("INT") || upper.contains("DEC")
+                || upper.contains("FLOAT") || upper.contains("DOUBLE") || upper.contains("REAL");
+    }
+
+    private boolean isContributionContext(String question, DashboardSummary summary) {
+        if (summary != null && summary.getBusinessIntent() != null) {
+            String intent = String.valueOf(summary.getBusinessIntent()).toUpperCase(Locale.ROOT);
+            if (intent.contains("CONTRIBUTION") || intent.contains("SHARE")) {
+                return true;
+            }
+        }
+        if (question == null || question.isBlank()) {
+            return false;
+        }
+        String lower = question.toLowerCase(Locale.ROOT);
+        for (String token : CONTRIBUTION_QUESTION_TOKENS) {
+            if (lower.contains(token)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isRatioOrRateField(String fieldName) {

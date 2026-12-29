@@ -88,7 +88,7 @@ public class SqlLearningRepository {
         return verifiedExamplesForQuestion(connectionId, fingerprint, dialect, null, limit);
     }
 
-    public List verifiedExamplesForQuestion(
+    public List<String> verifiedExamplesForQuestion(
             String connectionId,
             String fingerprint,
             String dialect,
@@ -111,8 +111,9 @@ public class SqlLearningRepository {
         );
 
         String targetPattern = canonicalizePattern(question);
-        Set queryTokens = tokenize(targetPattern);
+        Set<String> queryTokens = tokenize(targetPattern);
         String targetShape = inferAnalyticalShape(targetPattern);
+        boolean queryHasFilter = targetPattern.contains("filter") || targetPattern.contains("drill");
 
         List<ScoredCandidate> scored = new ArrayList<>();
         Set<String> seenSql = new LinkedHashSet<>();
@@ -130,7 +131,14 @@ public class SqlLearningRepository {
             int overlap = tokenOverlap(queryTokens, tokenize(normPattern));
             int shapeBonus = (!targetShape.isEmpty() && targetShape.equals(inferAnalyticalShape(normPattern))) ? 2 : 0;
             int cteBonus = sql.toLowerCase(Locale.ROOT).contains("with ") ? 1 : 0;
-            scored.add(new ScoredCandidate(overlap * 3 + shapeBonus + cteBonus, sql, inferSqlSignature(sql)));
+            boolean exampleHasFilter = normPattern.contains("filter") || normPattern.contains("drill");
+            int filterAlignment = (queryHasFilter == exampleHasFilter) ? 1 : -2;
+
+            scored.add(new ScoredCandidate(
+                    overlap * 3 + shapeBonus + cteBonus + filterAlignment,
+                    sql,
+                    inferSqlSignature(sql)
+            ));
         }
 
         scored.sort((a, b) -> Integer.compare(b.score, a.score));
@@ -205,10 +213,12 @@ public class SqlLearningRepository {
                 "UPDATE ai_sql_learning_event SET outcome = 'APPROVED' " +
                         "WHERE id = (" +
                         "  SELECT id FROM ai_sql_learning_event " +
-                        "  WHERE candidate_sql = ? " +
+                        "  WHERE candidate_sql = ? AND (question_pattern = ? OR ? = '') " +
                         "  ORDER BY id DESC LIMIT 1" +
                         ")",
-                sql
+                sql,
+                pattern,
+                pattern
         );
         if (updated == 0) {
             store.update(

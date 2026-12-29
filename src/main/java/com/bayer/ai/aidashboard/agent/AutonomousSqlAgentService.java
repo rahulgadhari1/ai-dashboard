@@ -71,6 +71,12 @@ public class AutonomousSqlAgentService {
     @Value("${agent.sql.lesson-recall-limit:2}")
     private int lessonRecallLimit;
 
+    @Value("${agent.sql.max-validation-retries-per-sql:1}")
+    private int maxValidationRetriesPerSql;
+
+    @Value("${agent.sql.max-unresolved-retries:2}")
+    private int maxUnresolvedRetries;
+
     public AutonomousSqlAgentService(
             ChatClient chatClient,
             ObjectMapper objectMapper,
@@ -106,12 +112,22 @@ public class AutonomousSqlAgentService {
         String payloadJson = null;
         boolean lastSqlValidated = false;
         String lastObservationHash = null;
+        Map<String, Integer> validationFailuresBySqlHash = new HashMap<>();
+        int unresolvedFailures = 0;
+        boolean forceRegenerateNext = false;
+
+        log.info("Agent run started. sessionId={}, connectionId={}, maxSteps={}, autoExecuteOnValid={}, lessons={}",
+                sessionId, connectionId, context.maxSteps(), autoExecuteOnValid, lessons.size());
 
         for (int step = 1; step <= context.maxSteps(); step++) {
-            AgentDecision decision = nextDecision(context, lessons, step, lastSqlValidated);
+            AgentDecision decision = nextDecision(
+                    context, lessons, step, lastSqlValidated, forceRegenerateNext
+            );
+            forceRegenerateNext = false;
 
             if (decision.action() == AgentDecision.Action.ABSTAIN) {
                 String reason = isBlank(decision.reason()) ? "Agent abstained from answering" : decision.reason();
+                log.info("Agent abstained at step={}: {}", step, reason);
                 context = emitStep(context, stepListener, new AgentStepResult(
                         step, decision.thought(), ACTION_ABSTAIN, STATUS_ERROR, null, null, reason
                 ));
@@ -146,6 +162,8 @@ public class AutonomousSqlAgentService {
             Map<String, String> args = decision.arguments() == null ? Map.of() : decision.arguments();
 
             try {
+                log.debug("Agent dispatching step={}/{}, tool={}, sessionId={}",
+                        step, context.maxSteps(), toolName, sessionId);
                 String observation = dispatchTool(connectionId, question, context, lowerTool, args);
 
                 if (TOOL_RESOLVE_FILE.equals(lowerTool)) {
@@ -177,6 +195,7 @@ public class AutonomousSqlAgentService {
                 if (TOOL_GENERATE_SQL_CANDIDATE.equals(lowerTool)
                         && hash != null
                         && (context.seenSqlHashes().contains(hash) || observationHash.equals(lastObservationHash))) {
+                    log.info("Agent detected duplicate SQL candidate at step={}, hash={}", step, hash);
                     context = emitStep(context, stepListener, new AgentStepResult(
                             step, decision.thought(), toolName, STATUS_INVALID, candidateSql, hash,
                             "DUPLICATE_CANDIDATE sha256=" + hash
@@ -186,6 +205,7 @@ public class AutonomousSqlAgentService {
 
                 if (TOOL_GENERATE_SQL_CANDIDATE.equals(lowerTool)) {
                     lastObservationHash = observationHash;
+                    unresolvedFailures = 0;
                 }
 
                 String status;
@@ -193,6 +213,14 @@ public class AutonomousSqlAgentService {
                     boolean valid = STATUS_VALID.equals(observation);
                     lastSqlValidated = valid;
                     status = valid ? STATUS_VALID : STATUS_INVALID;
+                    if (!valid && hash != null) {
+                        int failures = validationFailuresBySqlHash.merge(hash, 1, Integer::sum);
+                        if (failures >= Math.max(1, maxValidationRetriesPerSql)) {
+                            forceRegenerateNext = true;
+                            log.warn("Validation failed {} time(s) for sqlHash={} at step={}; forcing regeneration on next step",
+                                    failures, hash, step);
+                        }
+                    }
                 } else {
                     if (TOOL_GENERATE_SQL_CANDIDATE.equals(lowerTool)) {
                         lastSqlValidated = false;
@@ -225,10 +253,38 @@ public class AutonomousSqlAgentService {
                 }
             } catch (RuntimeException ex) {
                 lastSqlValidated = false;
+                String msg = ex.getMessage() == null ? "" : ex.getMessage();
+                String failedSql = context.lastCandidateSql();
+                String failedHash = isBlank(failedSql) ? null : sha256(failedSql);
+
+                if (TOOL_GENERATE_SQL_CANDIDATE.equals(lowerTool)
+                        && msg.toUpperCase(Locale.ROOT).contains("UNRESOLVED")) {
+                    unresolvedFailures++;
+                    log.warn("SQL candidate generation returned UNRESOLVED ({}/{}) at step={}",
+                            unresolvedFailures, Math.max(1, maxUnresolvedRetries), step);
+                    context = emitStep(context, stepListener, new AgentStepResult(
+                            step, decision.thought(), toolName, STATUS_ERROR,
+                            failedSql, failedHash, msg
+                    ));
+                    if (unresolvedFailures >= Math.max(1, maxUnresolvedRetries)) {
+                        memoryStore.recordEpisode(connectionId, question, failedSql, false, msg);
+                        return new AgentRunResult(context, ResolutionMode.ABSTAIN, null, null);
+                    }
+                    continue;
+                }
+
+                if (TOOL_VALIDATE_SQL_CANDIDATE.equals(lowerTool) && failedHash != null) {
+                    int failures = validationFailuresBySqlHash.merge(failedHash, 1, Integer::sum);
+                    if (failures >= Math.max(1, maxValidationRetriesPerSql)) {
+                        forceRegenerateNext = true;
+                        log.warn("Tool '{}' threw {} time(s) for sqlHash={} at step={}; forcing regeneration with diagnostic: {}",
+                                toolName, failures, failedHash, step, ex.getMessage());
+                    }
+                }
                 log.warn("Agent tool '{}' failed at step={}: {}", toolName, step, ex.getMessage());
                 context = emitStep(context, stepListener, new AgentStepResult(
                         step, decision.thought(), toolName, STATUS_ERROR,
-                        context.lastCandidateSql(), null, ex.getMessage()
+                        failedSql, failedHash, ex.getMessage()
                 ));
             }
         }
@@ -257,10 +313,25 @@ public class AutonomousSqlAgentService {
             AgentContext context,
             List<String> lessons,
             int step,
-            boolean lastSqlValidated
+            boolean lastSqlValidated,
+            boolean forceRegenerateNext
     ) {
         String lastSql = context.lastCandidateSql();
+        if (forceRegenerateNext) {
+            String diag = nullToEmpty(context.lastValidationError());
+            log.info("Bypassing fast-path at step={} to regenerate SQL with diagnostic='{}'",
+                    step, truncate(diag, 200));
+            return new AgentDecision(
+                    AgentDecision.Action.CALL_TOOL,
+                    "Regenerating SQL candidate after repeated validation failure",
+                    "generateSqlCandidate",
+                    Map.of("diagnostic", diag, "sql", nullToEmpty(lastSql)),
+                    null,
+                    diag
+            );
+        }
         if (!isBlank(lastSql) && !lastSqlValidated) {
+            log.debug("Fast-path validation at step={} for lastCandidateSql", step);
             return new AgentDecision(
                     AgentDecision.Action.CALL_TOOL,
                     "Fast-path validation of latest candidate",
@@ -271,6 +342,7 @@ public class AutonomousSqlAgentService {
             );
         }
         if (lastSqlValidated && !isBlank(lastSql)) {
+            log.debug("Fast-path execution at step={} for validated candidate", step);
             return new AgentDecision(
                     AgentDecision.Action.CALL_TOOL,
                     "Fast-path execution of validated candidate",
@@ -310,6 +382,7 @@ public class AutonomousSqlAgentService {
         );
         AgentDecision cached = decisionCache.get(cacheKey);
         if (cached != null) {
+            log.debug("Decision cache hit at step={}", step);
             return cached;
         }
 

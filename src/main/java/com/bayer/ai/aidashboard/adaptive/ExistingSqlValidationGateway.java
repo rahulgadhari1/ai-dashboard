@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Locale;
 
 @Component
 @Primary
@@ -48,7 +49,40 @@ public class ExistingSqlValidationGateway implements SqlValidationGateway {
         }
 
         check(connectionId, semantic.validate(connectionId, plan, sql), "semantic");
+        validateFilteredContributionDenominator(question, sql);
         check(connectionId, execution.validate(connectionId, sql), "execution");
+    }
+
+    private void validateFilteredContributionDenominator(String question, String sql) {
+        if (question == null || sql == null) {
+            return;
+        }
+        String qLower = question.toLowerCase(Locale.ROOT);
+        boolean isShareQuestion = qLower.contains("contribution")
+                || qLower.contains("share")
+                || qLower.contains("percentage")
+                || qLower.contains("percent");
+        boolean hasFilterContext = qLower.contains("drill down:") || qLower.contains("filters:");
+        if (!isShareQuestion || !hasFilterContext) {
+            return;
+        }
+
+        String normalizedSql = sql.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        int overIdx = normalizedSql.indexOf("over (");
+        if (overIdx < 0) {
+            overIdx = normalizedSql.indexOf("over(");
+        }
+
+        int firstWhereIdx = normalizedSql.indexOf(" where ");
+        boolean hasWhereBeforeWindow = firstWhereIdx >= 0
+                && (overIdx < 0 || firstWhereIdx < overIdx);
+
+        if (hasWhereBeforeWindow) {
+            throw new IllegalArgumentException(
+                    "[semantic] Contribution drill-down filtered rows before computing window denominator; "
+                            + "remove all WHERE clauses inside CTEs/subqueries before OVER () and apply the drill-down filter ONLY in the final outer SELECT"
+            );
+        }
     }
 
     private void check(String connectionId, ValidationResult result, String stage) {

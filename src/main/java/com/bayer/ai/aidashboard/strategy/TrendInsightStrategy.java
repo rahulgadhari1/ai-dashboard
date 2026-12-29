@@ -1,182 +1,371 @@
 package com.bayer.ai.aidashboard.strategy;
 
+import com.bayer.ai.aidashboard.service.MeasureRoleResolver;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.sql.Timestamp;
 import java.text.DecimalFormat;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Map;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.*;
 
 @Component
-public class TrendInsightStrategy
-        implements InsightStrategy {
+public class TrendInsightStrategy implements InsightStrategy {
+
+    private static final DateTimeFormatter MONTH_YEAR =
+            DateTimeFormatter.ofPattern(
+                    "MMMM yyyy",
+                    Locale.ENGLISH
+            );
+
+    private final MeasureRoleResolver measureRoleResolver;
+
+    public TrendInsightStrategy(
+            MeasureRoleResolver measureRoleResolver) {
+
+        this.measureRoleResolver = measureRoleResolver;
+    }
 
     @Override
     public List<String> generate(
-            List<Map<String,Object>> data) {
+            List<Map<String, Object>> data) {
 
-        if (data == null
-                || data.isEmpty()) {
-
-            return List.of(
-                    "No trend insights available.");
+        if (data == null || data.isEmpty()) {
+            return List.of("No trend insights available.");
         }
 
-        String valueColumn =
-                findNumericColumn(
-                        data.get(0));
+        String metric =
+                measureRoleResolver.resolvePrimaryMeasure(data);
 
         String dateColumn =
-                findDateColumn(
-                        data.get(0));
+                measureRoleResolver.resolveDateColumn(data);
 
-        if (valueColumn == null
-                || dateColumn == null) {
-
+        if (metric == null || dateColumn == null) {
             return List.of(
-                    "Insufficient data for trend analysis.");
+                    "Insufficient data for trend analysis."
+            );
         }
 
-        Map<String,Object> maxRow =
-                data.stream()
-                        .max(
-                                Comparator.comparingDouble(
-                                        r -> ((Number)
-                                                r.get(valueColumn))
-                                                .doubleValue()))
-                        .orElse(
-                                data.get(0));
+        boolean additive =
+                measureRoleResolver.isAdditive(metric);
 
-        Map<String,Object> minRow =
-                data.stream()
-                        .min(
-                                Comparator.comparingDouble(
-                                        r -> ((Number)
-                                                r.get(valueColumn))
-                                                .doubleValue()))
-                        .orElse(
-                                data.get(0));
+        Map<LocalDate, List<BigDecimal>> grouped =
+                new TreeMap<>();
 
-        double max =
-                ((Number)
-                        maxRow.get(valueColumn))
-                        .doubleValue();
+        int excluded = 0;
 
-        double min =
-                ((Number)
-                        minRow.get(valueColumn))
-                        .doubleValue();
+        for (Map<String, Object> row : data) {
 
-        double avg =
-                data.stream()
-                        .mapToDouble(
-                                r -> ((Number)
-                                        r.get(valueColumn))
-                                        .doubleValue())
-                        .average()
-                        .orElse(0);
+            if (row == null) {
+                excluded++;
+                continue;
+            }
 
-        double growth =
-                min == 0
-                        ? 0
-                        : ((max - min) / min) * 100;
+            BigDecimal value =
+                    MeasureRoleResolver.toBigDecimal(
+                            row.get(metric)
+                    );
+
+            LocalDate date =
+                    parseDate(row.get(dateColumn));
+
+            if (value == null || date == null) {
+                excluded++;
+                continue;
+            }
+
+            grouped.computeIfAbsent(
+                    date,
+                    ignored -> new ArrayList<>()
+            ).add(value);
+        }
+
+        if (grouped.isEmpty()) {
+            return List.of(
+                    "No valid chronological data available."
+            );
+        }
+
+        Map<LocalDate, BigDecimal> series =
+                new TreeMap<>();
+
+        grouped.forEach((date, values) -> {
+
+            BigDecimal sum = values.stream()
+                    .reduce(
+                            BigDecimal.ZERO,
+                            BigDecimal::add
+                    );
+
+            BigDecimal result = additive
+                    ? sum
+                    : sum.divide(
+                    BigDecimal.valueOf(values.size()),
+                    6,
+                    RoundingMode.HALF_UP
+            );
+
+            series.put(date, result);
+        });
+
+        List<Map.Entry<LocalDate, BigDecimal>> entries =
+                new ArrayList<>(series.entrySet());
 
         DecimalFormat df =
-                new DecimalFormat("#,##0.00");
+                new DecimalFormat("#,##0.##");
 
-        return List.of(
+        String metricLabel =
+                prettyName(metric).toLowerCase(Locale.ENGLISH);
 
-                "Highest sales were recorded in "
-                        + formatPeriod(
-                        maxRow.get(dateColumn))
-                        + " ("
-                        + df.format(max)
-                        + ")",
+        List<String> insights = new ArrayList<>();
 
-                "Lowest sales were recorded in "
-                        + formatPeriod(
-                        minRow.get(dateColumn))
-                        + " ("
-                        + df.format(min)
-                        + ")",
+        Map.Entry<LocalDate, BigDecimal> first =
+                entries.get(0);
 
-                "Average monthly sales were "
-                        + df.format(avg),
+        Map.Entry<LocalDate, BigDecimal> last =
+                entries.get(entries.size() - 1);
 
-                "Variation between peak and lowest month was "
-                        + df.format(growth)
-                        + "%"
+        if (entries.size() == 1) {
+
+            insights.add(
+                    prettyName(metric)
+                            + " for "
+                            + formatDate(first.getKey())
+                            + " was "
+                            + df.format(first.getValue())
+                            + "."
+            );
+
+            return insights;
+        }
+
+        Map.Entry<LocalDate, BigDecimal> highest =
+                entries.stream()
+                        .max(Map.Entry.comparingByValue())
+                        .orElseThrow();
+
+        Map.Entry<LocalDate, BigDecimal> lowest =
+                entries.stream()
+                        .min(Map.Entry.comparingByValue())
+                        .orElseThrow();
+
+        insights.add(
+                "Highest "
+                        + metricLabel
+                        + " occurred in "
+                        + formatDate(highest.getKey())
+                        + " at "
+                        + df.format(highest.getValue())
+                        + "."
         );
+
+        insights.add(
+                "Lowest "
+                        + metricLabel
+                        + " occurred in "
+                        + formatDate(lowest.getKey())
+                        + " at "
+                        + df.format(lowest.getValue())
+                        + "."
+        );
+
+        BigDecimal absoluteChange =
+                last.getValue().subtract(first.getValue());
+
+        String direction = absoluteChange.signum() > 0
+                ? "increased"
+                : absoluteChange.signum() < 0
+                ? "decreased"
+                : "remained unchanged";
+
+        insights.add(
+                "From "
+                        + formatDate(first.getKey())
+                        + " to "
+                        + formatDate(last.getKey())
+                        + ", "
+                        + metricLabel
+                        + " "
+                        + direction
+                        + " by "
+                        + df.format(absoluteChange.abs())
+                        + "."
+        );
+
+        if (first.getValue().compareTo(BigDecimal.ZERO) > 0) {
+
+            BigDecimal percentageChange =
+                    absoluteChange
+                            .multiply(BigDecimal.valueOf(100))
+                            .divide(
+                                    first.getValue(),
+                                    2,
+                                    RoundingMode.HALF_UP
+                            );
+
+            insights.add(
+                    "Overall percentage change was "
+                            + df.format(percentageChange)
+                            + "%."
+            );
+        }
+
+        int increases = 0;
+        int decreases = 0;
+        int unchanged = 0;
+
+        for (int i = 1; i < entries.size(); i++) {
+
+            BigDecimal previous =
+                    entries.get(i - 1).getValue();
+
+            BigDecimal current =
+                    entries.get(i).getValue();
+
+            int comparison =
+                    current.compareTo(previous);
+
+            if (comparison > 0) {
+                increases++;
+            } else if (comparison < 0) {
+                decreases++;
+            } else {
+                unchanged++;
+            }
+        }
+
+        insights.add(
+                "Across "
+                        + (entries.size() - 1)
+                        + " consecutive observations, "
+                        + metricLabel
+                        + " increased "
+                        + increases
+                        + " times, decreased "
+                        + decreases
+                        + " times, and remained unchanged "
+                        + unchanged
+                        + " times."
+        );
+
+        BigDecimal total = entries.stream()
+                .map(Map.Entry::getValue)
+                .reduce(
+                        BigDecimal.ZERO,
+                        BigDecimal::add
+                );
+
+        BigDecimal average = total.divide(
+                BigDecimal.valueOf(entries.size()),
+                4,
+                RoundingMode.HALF_UP
+        );
+
+        insights.add(
+                "Average "
+                        + metricLabel
+                        + " across "
+                        + entries.size()
+                        + " periods was "
+                        + df.format(average)
+                        + (additive
+                        ? ", with a combined total of "
+                        + df.format(total)
+                        : "")
+                        + "."
+        );
+
+        if (excluded > 0) {
+
+            insights.add(
+                    excluded
+                            + " rows were excluded from trend calculations "
+                            + "because the date or metric was invalid."
+            );
+        }
+
+        return insights;
     }
 
-    private String findNumericColumn(
-            Map<String,Object> row) {
+    private LocalDate parseDate(Object value) {
 
-        return row.entrySet()
-                .stream()
-                .filter(
-                        e -> e.getValue()
-                                instanceof Number)
-                .map(Map.Entry::getKey)
-                .findFirst()
-                .orElse(null);
-    }
+        if (value == null) {
+            return null;
+        }
 
-    private String findDateColumn(
-            Map<String,Object> row) {
+        if (value instanceof LocalDate date) {
+            return date;
+        }
 
-        return row.keySet()
-                .stream()
-                .filter(k ->
-                        k.toLowerCase()
-                                .contains("month")
-                                || k.toLowerCase()
-                                .contains("date")
-                                || k.toLowerCase()
-                                .contains("period"))
-                .findFirst()
-                .orElse(null);
-    }
+        if (value instanceof Timestamp timestamp) {
+            return timestamp.toLocalDateTime().toLocalDate();
+        }
 
-    private String formatPeriod(
-            Object value) {
+        if (value instanceof LocalDateTime dateTime) {
+            return dateTime.toLocalDate();
+        }
+
+        if (value instanceof OffsetDateTime dateTime) {
+            return dateTime.toLocalDate();
+        }
+
+        if (value instanceof java.sql.Date sqlDate) {
+            return sqlDate.toLocalDate();
+        }
+
+        String text = value.toString().trim();
 
         try {
 
-            java.time.LocalDate date;
+            if (text.matches("\\d{4}-\\d{2}")) {
 
-            if (value instanceof java.sql.Timestamp ts) {
-
-                date =
-                        ts.toLocalDateTime()
-                                .toLocalDate();
-            }
-            else {
-
-                date =
-                        java.time.LocalDate.parse(
-                                value.toString()
-                                        .substring(
-                                                0,
-                                                10));
+                return LocalDate.parse(
+                        text + "-01"
+                );
             }
 
-            return date.getMonth()
-                    .name()
-                    .substring(0, 1)
-                    +
-                    date.getMonth()
-                            .name()
-                            .substring(1)
-                            .toLowerCase()
-                    +
-                    " "
-                    +
-                    date.getYear();
+            if (text.length() >= 10) {
 
-        } catch (Exception ex) {
+                return LocalDate.parse(
+                        text.substring(0, 10)
+                );
+            }
 
-            return String.valueOf(value);
+            if (text.matches("\\d{4}")) {
+
+                return LocalDate.of(
+                        Integer.parseInt(text),
+                        1,
+                        1
+                );
+            }
+
+        } catch (DateTimeParseException
+                 | NumberFormatException ignored) {
+
+            return null;
         }
+
+        return null;
+    }
+
+    private String formatDate(LocalDate date) {
+
+        return MONTH_YEAR.format(date);
+    }
+
+    private String prettyName(String column) {
+
+        if (column == null || column.isBlank()) {
+            return "Metric";
+        }
+
+        String spaced = column.replace('_', ' ').trim();
+
+        return Character.toUpperCase(spaced.charAt(0))
+                + spaced.substring(1);
     }
 }

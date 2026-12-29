@@ -4,7 +4,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -16,6 +18,8 @@ import java.util.Set;
  * Generic, schema-graph-driven deterministic multi-fact CTE skeleton builder.
  * Builds pre-aggregated CTEs strictly from bound measure tables and attaches
  * verified FK dimension joins so grouping attributes remain in scope.
+ * For contribution/share queries with filters, keeps dimension filters in the
+ * final outer SELECT so window denominators span all categories.
  */
 @Component
 @Slf4j
@@ -151,6 +155,8 @@ public class MultiFactCteSkeletonBuilder {
         String anchorFactTable = factTables.iterator().next();
         List<String> outerSelect = new ArrayList<>();
         List<String> joins = new ArrayList<>();
+        List<String> dimAliases = new ArrayList<>();
+        String primaryMetricAlias = null;
 
         List<String> dimJoinClauses = buildDimensionJoins(snapshot, anchorCte, anchorFactTable, dimTables, tableByLower);
         for (String dimTable : dimTables) {
@@ -160,7 +166,9 @@ public class MultiFactCteSkeletonBuilder {
                 if (dim.column() != null && !dim.column().isBlank()) {
                     String colLower = dim.column().toLowerCase(Locale.ROOT);
                     if (extractColumnNames(dimInfo).contains(colLower)) {
-                        outerSelect.add(dimAlias + "." + colLower + " AS " + sanitizeAlias(dim.businessTerm()));
+                        String alias = sanitizeAlias(dim.businessTerm());
+                        outerSelect.add(dimAlias + "." + colLower + " AS " + alias);
+                        dimAliases.add(alias);
                     }
                 }
             }
@@ -168,6 +176,9 @@ public class MultiFactCteSkeletonBuilder {
 
         for (String col : cteProjectedCols.getOrDefault(anchorCte, Set.of())) {
             outerSelect.add(anchorCte + "." + col);
+            if (!col.endsWith("_id") && !"time_bucket".equals(col) && primaryMetricAlias == null) {
+                primaryMetricAlias = col;
+            }
         }
 
         for (int i = 1; i < cteAliases.size(); i++) {
@@ -185,6 +196,9 @@ public class MultiFactCteSkeletonBuilder {
             for (String col : cteProjectedCols.getOrDefault(rightCte, Set.of())) {
                 if (!sharedKeys.contains(col)) {
                     outerSelect.add(rightCte + "." + col);
+                    if (!col.endsWith("_id") && !"time_bucket".equals(col) && primaryMetricAlias == null) {
+                        primaryMetricAlias = col;
+                    }
                 }
             }
         }
@@ -192,8 +206,39 @@ public class MultiFactCteSkeletonBuilder {
         StringBuilder sql = new StringBuilder();
         sql.append("WITH ").append(String.join(",\n", ctes)).append("\n");
 
+        boolean isContribution = isContributionRequest(expressions);
         boolean hasRanking = resolved.rankings() != null && !resolved.rankings().isEmpty();
-        if (hasRanking) {
+
+        if (isContribution && !dimAliases.isEmpty() && primaryMetricAlias != null) {
+            String groupDim = dimAliases.get(0);
+            String outerWhere = buildOuterFilterClause(resolved, dimAliases);
+
+            sql.append(", base_agg AS (\n")
+                    .append("  SELECT ").append(String.join(", ", outerSelect)).append("\n")
+                    .append("  FROM ").append(anchorCte);
+            if (!dimJoinClauses.isEmpty()) {
+                sql.append("\n  ").append(String.join("\n  ", dimJoinClauses));
+            }
+            if (!joins.isEmpty()) {
+                sql.append("\n  ").append(String.join("\n  ", joins));
+            }
+            sql.append("\n),\n")
+                    .append("grouped_totals AS (\n")
+                    .append("  SELECT ").append(groupDim).append(", SUM(").append(primaryMetricAlias).append(") AS metric_total\n")
+                    .append("  FROM base_agg\n")
+                    .append("  GROUP BY ").append(groupDim).append("\n")
+                    .append("),\n")
+                    .append("shares AS (\n")
+                    .append("  SELECT ").append(groupDim).append(", metric_total,\n")
+                    .append("         100.0 * metric_total / NULLIF(SUM(metric_total) OVER (), 0) AS contribution_pct\n")
+                    .append("  FROM grouped_totals\n")
+                    .append(")\n")
+                    .append("SELECT * FROM shares");
+            if (!outerWhere.isBlank()) {
+                sql.append(" WHERE ").append(outerWhere);
+            }
+            sql.append(" ORDER BY contribution_pct DESC");
+        } else if (hasRanking) {
             var ranking = resolved.rankings().get(0);
             String dir = "ASC".equalsIgnoreCase(ranking.direction()) ? "ASC" : "DESC";
             String orderTarget = outerSelect.stream()
@@ -234,8 +279,8 @@ public class MultiFactCteSkeletonBuilder {
         }
 
         log.info(
-                "Built deterministic CTE skeleton. connection={}, multiFact={}, factTables={}, dimTables={}, ctes={}, verifiedEdges={}",
-                resolved.connectionId(), isMultiFact, factTables, dimTables, cteAliases.size(), verifiedEdges.size()
+                "Built deterministic CTE skeleton. connection={}, multiFact={}, contribution={}, factTables={}, dimTables={}, ctes={}, verifiedEdges={}",
+                resolved.connectionId(), isMultiFact, isContribution, factTables, dimTables, cteAliases.size(), verifiedEdges.size()
         );
 
         return new SkeletonPlan(
@@ -245,6 +290,64 @@ public class MultiFactCteSkeletonBuilder {
                 verifiedEdges,
                 sql.toString()
         );
+    }
+
+    private boolean isContributionRequest(@Nullable CompiledExpressionPlan expressions) {
+        if (expressions != null && expressions.sqlByTerm() != null) {
+            for (String key : expressions.sqlByTerm().keySet()) {
+                String lower = key == null ? "" : key.toLowerCase(Locale.ROOT);
+                if (lower.contains("contribution") || lower.contains("share") || lower.contains("pct") || lower.contains("percent")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String buildOuterFilterClause(
+            ResolvedAnalyticalRequest resolved,
+            List<String> dimAliases
+    ) {
+        if (resolved.filters() == null || resolved.filters().isEmpty() || dimAliases.isEmpty()) {
+            return "";
+        }
+        List<String> predicates = new ArrayList<>();
+        for (var f : resolved.filters()) {
+            if (f == null || f.dimensionTerm() == null) {
+                continue;
+            }
+            String alias = sanitizeAlias(f.dimensionTerm());
+            if (!dimAliases.contains(alias)) {
+                continue;
+            }
+            String rawValue = extractFirstFilterValue(f);
+            if (rawValue == null || rawValue.isBlank()) {
+                continue;
+            }
+            String val = rawValue.replace("'", "''");
+            predicates.add(alias + " ILIKE '" + val + "'");
+        }
+        return String.join(" AND ", predicates);
+    }
+
+    @Nullable
+    private String extractFirstFilterValue(Object filter) {
+        for (String methodName : List.of("values", "value", "literal", "filterValue", "operand", "rawValue")) {
+            try {
+                Method m = filter.getClass().getMethod(methodName);
+                Object result = m.invoke(filter);
+                if (result instanceof Collection<?> col && !col.isEmpty()) {
+                    Object first = col.iterator().next();
+                    return first == null ? null : String.valueOf(first).trim();
+                }
+                if (result != null) {
+                    return String.valueOf(result).trim();
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Try next accessor name
+            }
+        }
+        return null;
     }
 
     private List<String> buildDimensionJoins(
