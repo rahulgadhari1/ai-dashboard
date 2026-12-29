@@ -43,7 +43,7 @@ Key properties referenced by the codebase include:
   * `dashboard.adaptive.allowed-connections`
   * `dashboard.adaptive.max-attempts`
   * `dashboard.adaptive.require-all-calculation-expressions`
-  * `Semantic bootstrap controls:
+* Semantic bootstrap controls:
   * `dashboard.semantic.bootstrap.enabled`
   * `dashboard.semantic.expression-bootstrap.enabled`
   * `dashboard.semantic.expression-bootstrap.max-proposals-per-request`
