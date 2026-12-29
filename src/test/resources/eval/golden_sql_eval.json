@@ -1,0 +1,172 @@
+[
+  {
+    "id": "warehouses_by_country_simple",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "SIMPLE",
+    "expectedMode": "SQL",
+    "question": "Show warehouse count by country",
+    "goldenSql": "SELECT country, COUNT(*) AS warehouse_count FROM public.warehouses GROUP BY country ORDER BY warehouse_count DESC",
+    "orderSensitive": false
+  },
+  {
+    "id": "sales_by_category",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "SIMPLE",
+    "expectedMode": "SQL",
+    "question": "Show total sales amount by product category",
+    "goldenSql": "SELECT p.category, COALESCE(SUM(st.sales_amount), 0) AS total_sales FROM public.sales_transactions st JOIN public.products p ON st.product_id = p.product_id GROUP BY p.category ORDER BY total_sales DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "inventory_by_warehouse_region",
+    "connectionId": "default",
+    "category": "INVENTORY",
+    "difficulty": "SIMPLE",
+    "expectedMode": "SQL",
+    "question": "Show total stock on hand by warehouse region",
+    "goldenSql": "SELECT w.region, COALESCE(SUM(i.stock_on_hand), 0) AS total_stock FROM public.inventory i JOIN public.warehouses w ON i.warehouse_id = w.warehouse_id GROUP BY w.region ORDER BY total_stock DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "prescriptions_by_specialty",
+    "connectionId": "default",
+    "category": "JOIN_AGG",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show total prescription count by healthcare professional specialty",
+    "goldenSql": "SELECT h.specialty, COALESCE(SUM(pr.prescription_count), 0) AS total_prescriptions FROM public.prescriptions pr JOIN public.healthcare_professionals h ON pr.hcp_id = h.hcp_id GROUP BY h.specialty ORDER BY total_prescriptions DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "sales_by_region",
+    "connectionId": "default",
+    "category": "JOIN_AGG",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show total sales amount and units sold by customer region",
+    "goldenSql": "SELECT c.region, COALESCE(SUM(st.sales_amount), 0) AS total_sales, COALESCE(SUM(st.units_sold), 0) AS total_units FROM public.sales_transactions st JOIN public.customers c ON st.customer_id = c.customer_id GROUP BY c.region ORDER BY total_sales DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "sales_monthly_trend",
+    "connectionId": "default",
+    "category": "TREND",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show monthly sales amount trend over time",
+    "goldenSql": "SELECT DATE_TRUNC('month', transaction_date) AS time_bucket, COALESCE(SUM(sales_amount), 0) AS total_sales FROM public.sales_transactions GROUP BY 1 ORDER BY 1",
+    "orderSensitive": true
+  },
+  {
+    "id": "low_stock_items",
+    "connectionId": "default",
+    "category": "FILTER",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "List products where stock on hand is less than or equal to reorder level",
+    "goldenSql": "SELECT p.product_name, w.warehouse_name, i.stock_on_hand, i.reorder_level FROM public.inventory i JOIN public.products p ON i.product_id = p.product_id JOIN public.warehouses w ON i.warehouse_id = w.warehouse_id WHERE i.stock_on_hand <= i.reorder_level ORDER BY i.stock_on_hand ASC",
+    "orderSensitive": false
+  },
+  {
+    "id": "campaigns_spend_by_channel",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show total spend amount by marketing channel",
+    "goldenSql": "SELECT channel, COALESCE(SUM(spend_amount), 0) AS total_spend FROM public.marketing_campaigns GROUP BY channel ORDER BY total_spend DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "sales_contribution_category",
+    "connectionId": "default",
+    "category": "CONTRIBUTION",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Show revenue contribution percentage by product category",
+    "goldenSql": "WITH base_agg AS (SELECT p.category, COALESCE(SUM(st.sales_amount), 0) AS metric_total FROM public.sales_transactions st JOIN public.products p ON st.product_id = p.product_id GROUP BY p.category), shares AS (SELECT category, metric_total, 100.0 * metric_total / NULLIF(SUM(metric_total) OVER (), 0) AS contribution_pct FROM base_agg) SELECT category, metric_total, contribution_pct FROM shares ORDER BY contribution_pct DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "sales_contribution_drilldown",
+    "connectionId": "default",
+    "category": "DRILL_DOWN",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Show revenue contribution percentage by product category (drill down: category=Vitamins)",
+    "goldenSql": "WITH base_agg AS (SELECT p.category, COALESCE(SUM(st.sales_amount), 0) AS metric_total FROM public.sales_transactions st JOIN public.products p ON st.product_id = p.product_id GROUP BY p.category), shares AS (SELECT category, metric_total, 100.0 * metric_total / NULLIF(SUM(metric_total) OVER (), 0) AS contribution_pct FROM base_agg) SELECT category, metric_total, contribution_pct FROM shares WHERE category ILIKE 'Vitamins'",
+    "orderSensitive": false
+  },
+  {
+    "id": "top_5_brands_sales",
+    "connectionId": "default",
+    "category": "RANKING",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Top 5 brands by total sales amount",
+    "goldenSql": "WITH agg AS (SELECT p.brand_name, COALESCE(SUM(st.sales_amount), 0) AS total_sales FROM public.sales_transactions st JOIN public.products p ON st.product_id = p.product_id GROUP BY p.brand_name), ranked AS (SELECT brand_name, total_sales, DENSE_RANK() OVER (ORDER BY total_sales DESC) AS rnk FROM agg) SELECT brand_name, total_sales, rnk FROM ranked WHERE rnk <= 5 ORDER BY rnk, total_sales DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "campaign_roi_by_channel",
+    "connectionId": "default",
+    "category": "RATIO",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Show total revenue generated, spend amount, and revenue-to-spend ratio by marketing channel",
+    "goldenSql": "WITH perf AS (SELECT campaign_id, COALESCE(SUM(revenue_generated), 0) AS total_revenue, COALESCE(SUM(clicks), 0) AS total_clicks, COALESCE(SUM(conversions), 0) AS total_conversions FROM public.campaign_performance GROUP BY campaign_id), camp AS (SELECT channel, COALESCE(SUM(spend_amount), 0) AS total_spend, COALESCE(SUM(p.total_revenue), 0) AS total_revenue FROM public.marketing_campaigns mc LEFT JOIN perf p ON mc.campaign_id = p.campaign_id GROUP BY channel) SELECT channel, total_revenue, total_spend, total_revenue / NULLIF(total_spend, 0) AS revenue_per_spend FROM camp ORDER BY total_revenue DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "campaign_social_ctr",
+    "connectionId": "default",
+    "category": "FILTER_RATIO",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Show impressions, clicks, and click-through rate for Social channel campaigns",
+    "goldenSql": "SELECT mc.channel, COALESCE(SUM(cp.impressions), 0) AS impressions, COALESCE(SUM(cp.clicks), 0) AS clicks, 100.0 * COALESCE(SUM(cp.clicks), 0) / NULLIF(SUM(cp.impressions), 0) AS ctr_pct FROM public.campaign_performance cp JOIN public.marketing_campaigns mc ON cp.campaign_id = mc.campaign_id WHERE mc.channel ILIKE 'Social' GROUP BY mc.channel",
+    "orderSensitive": false
+  },
+  {
+    "id": "multifact_product_summary",
+    "connectionId": "default",
+    "category": "MULTI_FACT",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Compare total sales amount, campaign revenue generated, and prescription count by product category",
+    "goldenSql": "WITH sales_agg AS (SELECT product_id, COALESCE(SUM(sales_amount), 0) AS total_sales FROM public.sales_transactions GROUP BY product_id), perf_agg AS (SELECT product_id, COALESCE(SUM(revenue_generated), 0) AS campaign_revenue FROM public.campaign_performance GROUP BY product_id), rx_agg AS (SELECT product_id, COALESCE(SUM(prescription_count), 0) AS total_prescriptions FROM public.prescriptions GROUP BY product_id) SELECT p.category, COALESCE(SUM(s.total_sales), 0) AS total_sales, COALESCE(SUM(cp.campaign_revenue), 0) AS campaign_revenue, COALESCE(SUM(r.total_prescriptions), 0) AS total_prescriptions FROM public.products p LEFT JOIN sales_agg s ON p.product_id = s.product_id LEFT JOIN perf_agg cp ON p.product_id = cp.product_id LEFT JOIN rx_agg r ON p.product_id = r.product_id GROUP BY p.category ORDER BY total_sales DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "abstain_nonexistent_metric",
+    "connectionId": "default",
+    "category": "ABSTAIN",
+    "difficulty": "SIMPLE",
+    "expectedMode": "ABSTAIN",
+    "question": "Show galaxy warp drive telemetry by spacecraft hull",
+    "goldenSql": null,
+    "orderSensitive": false
+  },
+  {
+    "id": "file_search_check",
+    "connectionId": "default",
+    "category": "FILE_SEARCH",
+    "difficulty": "SIMPLE",
+    "expectedMode": "FILE_SEARCH",
+    "question": "Find local report files named sales_nov.csv",
+    "goldenSql": null,
+    "orderSensitive": false
+  },
+  {
+    "id": "file_analysis_check",
+    "connectionId": "default",
+    "category": "FILE_ANALYSIS",
+    "difficulty": "MEDIUM",
+    "expectedMode": "FILE_ANALYSIS",
+    "question": "Analyze local CSV file sales_nov.csv",
+    "goldenSql": null,
+    "orderSensitive": false
+  }
+]
