@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 @Service
 @Slf4j
@@ -51,6 +52,9 @@ public class AutonomousSqlAgentService {
     private static final String STATUS_OBSERVED = "OBSERVED";
     private static final String ACTION_FINAL_ANSWER = "FINAL_ANSWER";
     private static final String ACTION_ABSTAIN = "ABSTAIN";
+
+    private static final Pattern STRAY_ESCAPED_QUOTE_BEFORE_KEY =
+            Pattern.compile("\\\\\"([a-zA-Z0-9_]+\"\\s*:)");
 
     private final ChatClient chatClient;
     private final ObjectMapper objectMapper;
@@ -135,31 +139,64 @@ public class AutonomousSqlAgentService {
                 return new AgentRunResult(context, ResolutionMode.ABSTAIN, null, null);
             }
 
-            if (decision.action() == AgentDecision.Action.FINAL_ANSWER && decision.finalSql() != null) {
-                String normalized = stripSql(decision.finalSql());
-                String validation = (lastSqlValidated && normalized.equals(context.lastCandidateSql()))
-                        ? STATUS_VALID
-                        : tools.validateSqlCandidate(connectionId, question, normalized);
-                if (STATUS_VALID.equals(validation)) {
-                    payloadJson = tools.executeSql(connectionId, normalized);
-                    String hash = sha256(normalized);
+            if (decision.action() == AgentDecision.Action.FINAL_ANSWER) {
+                if (isResolvedFilePath(resolvedPath) && isBlank(decision.finalSql())) {
+                    log.info("Completing file discovery run at step={} with resolvedPath={}", step, resolvedPath);
                     context = emitStep(context, stepListener, new AgentStepResult(
-                            step, decision.thought(), ACTION_FINAL_ANSWER, STATUS_FINAL, normalized, hash, "EXECUTED"
+                            step, decision.thought(), ACTION_FINAL_ANSWER, STATUS_FINAL, null, null, resolvedPath
                     ));
-                    memoryStore.recordEpisode(connectionId, question, normalized, true, "Agent executed query");
-                    return new AgentRunResult(context, ResolutionMode.DATABASE, null, payloadJson);
+                    memoryStore.recordEpisode(connectionId, question, null, true, "Resolved file " + resolvedPath);
+                    return new AgentRunResult(context, ResolutionMode.FILE_SEARCH, resolvedPath, "[]");
                 }
-                lastSqlValidated = false;
-                context = emitStep(context, stepListener, new AgentStepResult(
-                        step, decision.thought(), ACTION_FINAL_ANSWER, STATUS_INVALID,
-                        normalized, sha256(normalized), validation
-                ));
-                continue;
+                if (decision.finalSql() != null) {
+                    String normalized = stripSql(decision.finalSql());
+                    if (!isBlank(normalized)) {
+                        String validation = (lastSqlValidated && normalized.equals(context.lastCandidateSql()))
+                                ? STATUS_VALID
+                                : tools.validateSqlCandidate(connectionId, question, normalized);
+                        if (STATUS_VALID.equals(validation)) {
+                            payloadJson = tools.executeSql(connectionId, normalized);
+                            String hash = sha256(normalized);
+                            context = emitStep(context, stepListener, new AgentStepResult(
+                                    step, decision.thought(), ACTION_FINAL_ANSWER, STATUS_FINAL, normalized, hash, "EXECUTED"
+                            ));
+                            memoryStore.recordEpisode(connectionId, question, normalized, true, "Agent executed query");
+                            return new AgentRunResult(context, ResolutionMode.DATABASE, null, payloadJson);
+                        }
+                        lastSqlValidated = false;
+                        context = emitStep(context, stepListener, new AgentStepResult(
+                                step, decision.thought(), ACTION_FINAL_ANSWER, STATUS_INVALID,
+                                normalized, sha256(normalized), validation
+                        ));
+                        continue;
+                    }
+                }
             }
 
             String toolName = decision.toolName() == null ? "" : decision.toolName().trim();
             String lowerTool = toolName.toLowerCase(Locale.ROOT);
             Map<String, String> args = decision.arguments() == null ? Map.of() : decision.arguments();
+
+            // Bypass SQL semantic gating if a file has already been resolved or is explicitly requested
+            if (TOOL_GENERATE_SQL_CANDIDATE.equals(lowerTool)
+                    && isFileDiscoveryBypass(question, resolvedPath)) {
+                String pathForResult = isResolvedFilePath(resolvedPath)
+                        ? resolvedPath
+                        : args.getOrDefault("path", "");
+                log.info("Bypassing SQL semantic gating at step={} for file/source discovery intent (path='{}')",
+                        step, pathForResult);
+                context = emitStep(context, stepListener, new AgentStepResult(
+                        step, decision.thought(), ACTION_FINAL_ANSWER, STATUS_FINAL, null, null,
+                        isBlank(pathForResult) ? "FILE_SEARCH" : pathForResult
+                ));
+                memoryStore.recordEpisode(connectionId, question, null, true, "Bypassed SQL gating for file discovery");
+                return new AgentRunResult(
+                        context,
+                        ResolutionMode.FILE_SEARCH,
+                        isBlank(pathForResult) ? null : pathForResult,
+                        "[]"
+                );
+            }
 
             try {
                 log.debug("Agent dispatching step={}/{}, tool={}, sessionId={}",
@@ -169,6 +206,15 @@ public class AutonomousSqlAgentService {
                 if (TOOL_RESOLVE_FILE.equals(lowerTool)) {
                     mode = ResolutionMode.FILE_SEARCH;
                     resolvedPath = observation;
+                    if (isResolvedFilePath(resolvedPath)) {
+                        log.info("File resolved at step={}; returning FILE_SEARCH without SQL semantic gating: {}",
+                                step, resolvedPath);
+                        context = emitStep(context, stepListener, new AgentStepResult(
+                                step, decision.thought(), toolName, STATUS_FINAL, null, null, resolvedPath
+                        ));
+                        memoryStore.recordEpisode(connectionId, question, null, true, "Resolved file " + resolvedPath);
+                        return new AgentRunResult(context, ResolutionMode.FILE_SEARCH, resolvedPath, "[]");
+                    }
                 } else if (TOOL_ANALYZE_FILE_PATH.equals(lowerTool)) {
                     mode = ResolutionMode.FILE_ANALYSIS;
                     resolvedPath = args.getOrDefault("path", resolvedPath);
@@ -299,6 +345,33 @@ public class AutonomousSqlAgentService {
         return runFull(sessionId, connectionId, question).context();
     }
 
+    private boolean isResolvedFilePath(String path) {
+        if (isBlank(path)) {
+            return false;
+        }
+        String trimmed = path.trim();
+        return !"FILE_SEARCH".equalsIgnoreCase(trimmed)
+                && !"NO_MATCHING_FILE".equalsIgnoreCase(trimmed)
+                && !"NONE".equalsIgnoreCase(trimmed);
+    }
+
+    private boolean isFileDiscoveryBypass(String question, String resolvedPath) {
+        if (isResolvedFilePath(resolvedPath)) {
+            return true;
+        }
+        if (isBlank(question)) {
+            return false;
+        }
+        String q = question.toLowerCase(Locale.ROOT);
+        boolean asksForArtifact = q.matches(
+                ".*\\b(file|csv|xlsx|xls|parquet|json|path|download|export)\\b.*"
+        );
+        boolean asksForMetricSql = q.matches(
+                ".*\\b(sum|avg|average|count|contribution|share|trend|group by|top \\d+|ratio|percent|percentage)\\b.*"
+        );
+        return asksForArtifact && !asksForMetricSql;
+    }
+
     private AgentContext emitStep(AgentContext context, AgentStepListener listener, AgentStepResult stepResult) {
         AgentContext updated = context.appendStep(stepResult);
         try {
@@ -411,7 +484,7 @@ public class AutonomousSqlAgentService {
             log.debug("Agent step={} raw decision: {}", step, truncate(raw, 1000));
             String clean = extractJsonObject(raw);
 
-            JsonNode root = objectMapper.readTree(clean);
+            JsonNode root = parseDecisionJson(clean);
             AgentDecision.Action action = parseAction(root.path("action").asText(""));
             String toolName = readNullableText(root, "toolName", "");
             String thought = readNullableText(root, "thought", "");
@@ -453,6 +526,15 @@ public class AutonomousSqlAgentService {
                     null,
                     ex.getMessage()
             );
+        }
+    }
+
+    private JsonNode parseDecisionJson(String clean) throws Exception {
+        try {
+            return objectMapper.readTree(clean);
+        } catch (Exception firstFailure) {
+            String repaired = STRAY_ESCAPED_QUOTE_BEFORE_KEY.matcher(clean).replaceAll("\"$1");
+            return objectMapper.readTree(repaired);
         }
     }
 
