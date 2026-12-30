@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -29,6 +30,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @SpringBootTest
+@ActiveProfiles("eval")
 @EnabledIfSystemProperty(named = "eval.live", matches = "true")
 public class FullPathSqlAccuracyEvalIT {
 
@@ -101,6 +103,8 @@ public class FullPathSqlAccuracyEvalIT {
             );
         }
 
+        cases = filterCasesBySystemProperty(cases);
+
         List<EvalResult> results = new ArrayList<>();
 
         int modeMatchCount = 0;
@@ -137,7 +141,9 @@ public class FullPathSqlAccuracyEvalIT {
                 DashboardResponse resp =
                         agentService.analyze(tc.question());
 
-                observedMode = classifyObservedMode(resp);
+                observedMode = EvalRuntimeGuard.normalizeModeForReport(
+                        classifyObservedMode(resp)
+                );
 
                 modeMatched = expectedMode.equals(observedMode);
 
@@ -167,8 +173,7 @@ public class FullPathSqlAccuracyEvalIT {
                         DataSource ds =
                                 connections.get(tc.connectionId());
 
-                        JdbcTemplate jdbc =
-                                new JdbcTemplate(ds);
+                        JdbcTemplate jdbc = new JdbcTemplate(ds);
 
                         List<Map<String, Object>> actualRows =
                                 jdbc.queryForList(sql);
@@ -182,12 +187,11 @@ public class FullPathSqlAccuracyEvalIT {
                             List<Map<String, Object>> expectedRows =
                                     jdbc.queryForList(tc.goldenSql());
 
-                            ComparisonOutcome cmp =
-                                    compareRows(
-                                            expectedRows,
-                                            actualRows,
-                                            tc.orderSensitive()
-                                    );
+                            ComparisonOutcome cmp = compareRows(
+                                    expectedRows,
+                                    actualRows,
+                                    tc.orderSensitive()
+                            );
 
                             matchOk = cmp.matched();
 
@@ -196,6 +200,7 @@ public class FullPathSqlAccuracyEvalIT {
                             } else {
                                 err = cmp.diffSummary();
                             }
+
                         } else {
                             err = "Golden SQL is missing";
                         }
@@ -216,6 +221,12 @@ public class FullPathSqlAccuracyEvalIT {
                                 + observedMode
                                 + ": "
                                 + insightMsg;
+
+                        if (EvalRuntimeGuard
+                                .isNonRecoverablePlanFailure(err)) {
+
+                            err = "[NON_RECOVERABLE] " + err;
+                        }
                     }
 
                 } else {
@@ -236,6 +247,15 @@ public class FullPathSqlAccuracyEvalIT {
                 err = ex.getClass().getSimpleName()
                         + ": "
                         + ex.getMessage();
+
+                if (EvalRuntimeGuard
+                        .isNonRecoverablePlanFailure(err)) {
+
+                    err = "[NON_RECOVERABLE] " + err;
+                }
+
+                observedMode =
+                        EvalRuntimeGuard.normalizeModeForReport("ERROR");
             }
 
             long elapsed =
@@ -286,6 +306,30 @@ public class FullPathSqlAccuracyEvalIT {
         writeReportJson(report);
     }
 
+    private List<EvalCase> filterCasesBySystemProperty(
+            List<EvalCase> cases
+    ) {
+
+        String rawIds = System.getProperty("eval.caseIds");
+
+        if (rawIds == null || rawIds.isBlank()) {
+            return cases;
+        }
+
+        Set<String> allowed = Arrays.stream(rawIds.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toSet());
+
+        if (allowed.isEmpty()) {
+            return cases;
+        }
+
+        return cases.stream()
+                .filter(c -> allowed.contains(c.id()))
+                .toList();
+    }
+
     private String classifyObservedMode(
             DashboardResponse resp
     ) {
@@ -303,11 +347,13 @@ public class FullPathSqlAccuracyEvalIT {
 
         if (sql != null
                 && sql.startsWith("LOCAL_FILE_SEARCH")) {
+
             return "FILE_SEARCH";
         }
 
         if (sql != null
                 && sql.startsWith("LOCAL_FILE :")) {
+
             return "FILE_ANALYSIS";
         }
 
@@ -351,11 +397,13 @@ public class FullPathSqlAccuracyEvalIT {
 
                     if (val instanceof Double d
                             && (d.isNaN() || d.isInfinite())) {
+
                         return false;
                     }
 
                     if (val instanceof Float f
                             && (f.isNaN() || f.isInfinite())) {
+
                         return false;
                     }
                 }
@@ -387,6 +435,7 @@ public class FullPathSqlAccuracyEvalIT {
 
         if (resp.getInsights() == null
                 || resp.getInsights().isEmpty()) {
+
             return false;
         }
 
@@ -436,22 +485,22 @@ public class FullPathSqlAccuracyEvalIT {
                                     .add(value);
 
                         } catch (NumberFormatException ex) {
+
                             return false;
                         }
                     }
                 }
             }
 
-            for (List<BigDecimal> values
-                    : shareColumns.values()) {
+            for (List<BigDecimal> values : shareColumns.values()) {
 
                 if (values.size() != records.size()) {
                     continue;
                 }
 
                 boolean allHundred = values.stream()
-                        .allMatch(value ->
-                                value.compareTo(
+                        .allMatch(
+                                value -> value.compareTo(
                                         BigDecimal.valueOf(100)
                                 ) == 0
                         );
@@ -534,8 +583,8 @@ public class FullPathSqlAccuracyEvalIT {
 
         return row.entrySet()
                 .stream()
-                .map(entry ->
-                        String.valueOf(entry.getKey())
+                .map(
+                        entry -> String.valueOf(entry.getKey())
                                 .trim()
                                 .toLowerCase(Locale.ROOT)
                                 + "="
@@ -556,10 +605,7 @@ public class FullPathSqlAccuracyEvalIT {
             try {
 
                 return new BigDecimal(n.toString())
-                        .setScale(
-                                2,
-                                RoundingMode.HALF_UP
-                        )
+                        .setScale(2, RoundingMode.HALF_UP)
                         .stripTrailingZeros()
                         .toPlainString();
 
@@ -570,29 +616,24 @@ public class FullPathSqlAccuracyEvalIT {
         }
 
         if (val instanceof Timestamp ts) {
-
             return ts.toLocalDateTime()
                     .toLocalDate()
                     .toString();
         }
 
         if (val instanceof java.sql.Date d) {
-
             return d.toLocalDate().toString();
         }
 
         if (val instanceof LocalDateTime ldt) {
-
             return ldt.toLocalDate().toString();
         }
 
         if (val instanceof LocalDate ld) {
-
             return ld.toString();
         }
 
         if (val instanceof Date d) {
-
             return d.toInstant()
                     .atZone(ZoneOffset.UTC)
                     .toLocalDate()
@@ -622,14 +663,13 @@ public class FullPathSqlAccuracyEvalIT {
                                 )
                         );
 
-        Map<String, String> out =
-                new LinkedHashMap<>();
+        Map<String, String> out = new LinkedHashMap<>();
 
         grouped.forEach((key, items) -> {
 
             long passed = items.stream()
-                    .filter(r ->
-                            r.modeMatched()
+                    .filter(
+                            r -> r.modeMatched()
                                     && (
                                     "SQL".equals(r.expectedMode())
                                             ? r.resultMatched()
@@ -647,10 +687,7 @@ public class FullPathSqlAccuracyEvalIT {
                             + String.format(
                             Locale.ROOT,
                             "%.1f%%",
-                            pct(
-                                    (int) passed,
-                                    items.size()
-                            )
+                            pct((int) passed, items.size())
                     )
                             + ")"
             );
@@ -693,8 +730,7 @@ public class FullPathSqlAccuracyEvalIT {
         );
 
         System.out.printf(
-                "SQL Gen/Exec/Match: %.1f%% / %.1f%% / %.1f%% "
-                        + "(of %d SQL cases)%n",
+                "SQL Gen/Exec/Match: %.1f%% / %.1f%% / %.1f%% (of %d SQL cases)%n",
                 report.sqlGeneratePassPct(),
                 report.sqlExecutePassPct(),
                 report.sqlExactMatchPct(),
@@ -733,17 +769,15 @@ public class FullPathSqlAccuracyEvalIT {
 
         for (EvalResult result : report.results()) {
 
-            boolean passed =
-                    result.modeMatched()
-                            && (
-                            "SQL".equals(result.expectedMode())
-                                    ? result.resultMatched()
-                                    : result.sanityPassed()
-                    );
+            boolean passed = result.modeMatched()
+                    && (
+                    "SQL".equals(result.expectedMode())
+                            ? result.resultMatched()
+                            : result.sanityPassed()
+            );
 
             System.out.printf(
-                    "[%s] %-32s %-8s exp=%-13s "
-                            + "obs=%-13s %6dms %s%n",
+                    "[%s] %-32s %-8s exp=%-13s obs=%-13s %6dms %s%n",
                     passed ? "PASS" : "FAIL",
                     result.id(),
                     result.difficulty(),
@@ -772,14 +806,10 @@ public class FullPathSqlAccuracyEvalIT {
                     "full-path-eval-report.json"
             );
 
-            Files.createDirectories(
-                    out.getParent()
-            );
+            Files.createDirectories(out.getParent());
 
             mapper.copy()
-                    .enable(
-                            SerializationFeature.INDENT_OUTPUT
-                    )
+                    .enable(SerializationFeature.INDENT_OUTPUT)
                     .writeValue(
                             out.toFile(),
                             report

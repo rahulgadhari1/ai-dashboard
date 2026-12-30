@@ -81,6 +81,9 @@ public class AutonomousSqlAgentService {
     @Value("${agent.sql.max-unresolved-retries:2}")
     private int maxUnresolvedRetries;
 
+    @Value("${dashboard.routing.file-policy-enabled:true}")
+    private boolean filePolicyEnabled;
+
     public AutonomousSqlAgentService(
             ChatClient chatClient,
             ObjectMapper objectMapper,
@@ -206,7 +209,8 @@ public class AutonomousSqlAgentService {
                 if (TOOL_RESOLVE_FILE.equals(lowerTool)) {
                     mode = ResolutionMode.FILE_SEARCH;
                     resolvedPath = observation;
-                    if (isResolvedFilePath(resolvedPath)) {
+                    FileRoutingPolicy.Decision policyDecision = evaluateRoutingPolicy(question, resolvedPath);
+                    if (isResolvedFilePath(resolvedPath) && policyDecision.route() != FileRoutingPolicy.Route.SQL) {
                         log.info("File resolved at step={}; returning FILE_SEARCH without SQL semantic gating: {}",
                                 step, resolvedPath);
                         context = emitStep(context, stepListener, new AgentStepResult(
@@ -214,6 +218,12 @@ public class AutonomousSqlAgentService {
                         ));
                         memoryStore.recordEpisode(connectionId, question, null, true, "Resolved file " + resolvedPath);
                         return new AgentRunResult(context, ResolutionMode.FILE_SEARCH, resolvedPath, "[]");
+                    }
+                    if (isResolvedFilePath(resolvedPath) && policyDecision.route() == FileRoutingPolicy.Route.SQL) {
+                        log.warn("FileRoutingPolicy suppressed early FILE_SEARCH exit at step={} for analytical prompt (reason='{}')",
+                                step, policyDecision.reason());
+                        resolvedPath = null;
+                        mode = ResolutionMode.DATABASE;
                     }
                 } else if (TOOL_ANALYZE_FILE_PATH.equals(lowerTool)) {
                     mode = ResolutionMode.FILE_ANALYSIS;
@@ -292,10 +302,15 @@ public class AutonomousSqlAgentService {
                 }
 
                 if ("FILE_SEARCH".equals(observation) || "NO_MATCHING_FILE".equals(observation)) {
-                    context = emitStep(context, stepListener, new AgentStepResult(
-                            step, "File search complete", ACTION_FINAL_ANSWER, STATUS_FINAL, null, null, observation
-                    ));
-                    return new AgentRunResult(context, ResolutionMode.FILE_SEARCH, null, "[]");
+                    FileRoutingPolicy.Decision policyDecision = evaluateRoutingPolicy(question, null);
+                    if (policyDecision.route() != FileRoutingPolicy.Route.SQL) {
+                        context = emitStep(context, stepListener, new AgentStepResult(
+                                step, "File search complete", ACTION_FINAL_ANSWER, STATUS_FINAL, null, null, observation
+                        ));
+                        return new AgentRunResult(context, ResolutionMode.FILE_SEARCH, null, "[]");
+                    }
+                    log.warn("FileRoutingPolicy ignored '{}' observation for analytical prompt (reason='{}')",
+                            observation, policyDecision.reason());
                 }
             } catch (RuntimeException ex) {
                 lastSqlValidated = false;
@@ -335,14 +350,35 @@ public class AutonomousSqlAgentService {
             }
         }
 
-        memoryStore.recordEpisode(connectionId, question, context.lastCandidateSql(), false, context.lastValidationError());
+        String lastErr = nullToEmpty(context.lastValidationError());
+        memoryStore.recordEpisode(connectionId, question, context.lastCandidateSql(), false, lastErr);
+        String prefix = isNonRecoverableFailure(lastErr) ? "[NON_RECOVERABLE] " : "";
         throw new IllegalStateException(
-                "Agent exhausted steps without completing request. Last error: " + context.lastValidationError()
+                prefix + "Agent exhausted steps without completing request. Last error: " + lastErr
         );
     }
 
     public AgentContext run(String sessionId, String connectionId, String question) {
         return runFull(sessionId, connectionId, question).context();
+    }
+
+    private FileRoutingPolicy.Decision evaluateRoutingPolicy(String question, String resolvedPath) {
+        if (!filePolicyEnabled) {
+            return new FileRoutingPolicy.Decision(FileRoutingPolicy.Route.FILE_SEARCH, "File policy disabled");
+        }
+        List<String> paths = isResolvedFilePath(resolvedPath) ? List.of(resolvedPath) : List.of();
+        return FileRoutingPolicy.evaluate(question, paths);
+    }
+
+    private boolean isNonRecoverableFailure(String error) {
+        if (isBlank(error)) {
+            return false;
+        }
+        String lower = error.toLowerCase(Locale.ROOT);
+        return lower.contains("unverified join predicate")
+                || lower.contains("unknown column reference")
+                || lower.contains("not authorized by analytical plan")
+                || lower.contains("exhausted steps");
     }
 
     private boolean isResolvedFilePath(String path) {
@@ -357,19 +393,18 @@ public class AutonomousSqlAgentService {
 
     private boolean isFileDiscoveryBypass(String question, String resolvedPath) {
         if (isResolvedFilePath(resolvedPath)) {
-            return true;
+            return filePolicyEnabled
+                    ? FileRoutingPolicy.evaluate(question, List.of(resolvedPath)).route() != FileRoutingPolicy.Route.SQL
+                    : true;
         }
         if (isBlank(question)) {
             return false;
         }
-        String q = question.toLowerCase(Locale.ROOT);
-        boolean asksForArtifact = q.matches(
-                ".*\\b(file|csv|xlsx|xls|parquet|json|path|download|export)\\b.*"
-        );
-        boolean asksForMetricSql = q.matches(
-                ".*\\b(sum|avg|average|count|contribution|share|trend|group by|top \\d+|ratio|percent|percentage)\\b.*"
-        );
-        return asksForArtifact && !asksForMetricSql;
+        if (filePolicyEnabled) {
+            FileRoutingPolicy.Decision decision = FileRoutingPolicy.evaluate(question, List.of());
+            return decision.route() != FileRoutingPolicy.Route.SQL;
+        }
+        return false;
     }
 
     private AgentContext emitStep(AgentContext context, AgentStepListener listener, AgentStepResult stepResult) {

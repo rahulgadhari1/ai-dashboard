@@ -3,37 +3,31 @@ package com.bayer.ai.aidashboard.adaptive;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
-
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
 
 import javax.sql.DataSource;
-
 import java.io.IOException;
 import java.io.InputStream;
-
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-
 import java.nio.file.Files;
 import java.nio.file.Path;
-
 import java.sql.Timestamp;
-
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
-
 import java.util.*;
 import java.util.stream.Collectors;
 
 @SpringBootTest
+@ActiveProfiles("eval")
 @EnabledIfSystemProperty(named = "eval.live", matches = "true")
 public class SqlAccuracyEvalIT {
 
@@ -77,6 +71,11 @@ public class SqlAccuracyEvalIT {
             List<EvalResult> results
     ) {}
 
+    private record ComparisonOutcome(
+            boolean matched,
+            String diffSummary
+    ) {}
+
     @Test
     void runGoldenSqlEvaluation() throws Exception {
 
@@ -91,6 +90,8 @@ public class SqlAccuracyEvalIT {
                     new TypeReference<List<EvalCase>>() {}
             );
         }
+
+        cases = filterCasesBySystemProperty(cases);
 
         List<EvalResult> results = new ArrayList<>();
 
@@ -116,12 +117,19 @@ public class SqlAccuracyEvalIT {
                         tc.question()
                 );
 
+                if (generatedSql == null
+                        || generatedSql.isBlank()) {
+
+                    throw new IllegalStateException(
+                            "SQL generation returned empty SQL"
+                    );
+                }
+
                 genOk = true;
                 genPass++;
 
-                DataSource ds = connections.get(
-                        tc.connectionId()
-                );
+                DataSource ds =
+                        connections.get(tc.connectionId());
 
                 JdbcTemplate jdbc = new JdbcTemplate(ds);
 
@@ -130,6 +138,15 @@ public class SqlAccuracyEvalIT {
 
                 execOk = true;
                 execPass++;
+
+                if (tc.goldenSql() == null
+                        || tc.goldenSql().isBlank()) {
+
+                    throw new IllegalStateException(
+                            "Golden SQL is missing for case: "
+                                    + tc.id()
+                    );
+                }
 
                 List<Map<String, Object>> expectedRows =
                         jdbc.queryForList(tc.goldenSql());
@@ -153,6 +170,12 @@ public class SqlAccuracyEvalIT {
                 err = ex.getClass().getSimpleName()
                         + ": "
                         + ex.getMessage();
+
+                if (EvalRuntimeGuard
+                        .isNonRecoverablePlanFailure(err)) {
+
+                    err = "[NON_RECOVERABLE] " + err;
+                }
             }
 
             long elapsed =
@@ -196,10 +219,29 @@ public class SqlAccuracyEvalIT {
         writeReportJson(report);
     }
 
-    private record ComparisonOutcome(
-            boolean matched,
-            String diffSummary
-    ) {}
+    private List<EvalCase> filterCasesBySystemProperty(
+            List<EvalCase> cases
+    ) {
+
+        String rawIds = System.getProperty("eval.caseIds");
+
+        if (rawIds == null || rawIds.isBlank()) {
+            return cases;
+        }
+
+        Set<String> allowed = Arrays.stream(rawIds.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toSet());
+
+        if (allowed.isEmpty()) {
+            return cases;
+        }
+
+        return cases.stream()
+                .filter(c -> allowed.contains(c.id()))
+                .toList();
+    }
 
     private ComparisonOutcome compareRows(
             List<Map<String, Object>> expected,
@@ -220,30 +262,33 @@ public class SqlAccuracyEvalIT {
         }
 
         if (expected.isEmpty()) {
-            return new ComparisonOutcome(true, null);
+
+            return new ComparisonOutcome(
+                    true,
+                    null
+            );
         }
 
         List<String> expNorm = expected.stream()
                 .map(this::canonicalRow)
-                .toList();
+                .collect(Collectors.toCollection(ArrayList::new));
 
         List<String> actNorm = actual.stream()
                 .map(this::canonicalRow)
-                .toList();
+                .collect(Collectors.toCollection(ArrayList::new));
 
         if (!orderSensitive) {
 
-            expNorm = expNorm.stream()
-                    .sorted()
-                    .toList();
-
-            actNorm = actNorm.stream()
-                    .sorted()
-                    .toList();
+            Collections.sort(expNorm);
+            Collections.sort(actNorm);
         }
 
         if (expNorm.equals(actNorm)) {
-            return new ComparisonOutcome(true, null);
+
+            return new ComparisonOutcome(
+                    true,
+                    null
+            );
         }
 
         for (int i = 0; i < expNorm.size(); i++) {
@@ -273,9 +318,15 @@ public class SqlAccuracyEvalIT {
             Map<String, Object> row
     ) {
 
-        return row.values()
+        return row.entrySet()
                 .stream()
-                .map(this::normalizeCell)
+                .map(
+                        entry -> String.valueOf(entry.getKey())
+                                .trim()
+                                .toLowerCase(Locale.ROOT)
+                                + "="
+                                + normalizeCell(entry.getValue())
+                )
                 .sorted()
                 .collect(Collectors.joining("|"));
     }
@@ -288,13 +339,20 @@ public class SqlAccuracyEvalIT {
 
         if (val instanceof Number n) {
 
-            return new BigDecimal(n.toString())
-                    .setScale(
-                            2,
-                            RoundingMode.HALF_UP
-                    )
-                    .stripTrailingZeros()
-                    .toPlainString();
+            try {
+
+                return new BigDecimal(n.toString())
+                        .setScale(
+                                2,
+                                RoundingMode.HALF_UP
+                        )
+                        .stripTrailingZeros()
+                        .toPlainString();
+
+            } catch (NumberFormatException ex) {
+
+                return String.valueOf(val);
+            }
         }
 
         if (val instanceof Timestamp ts) {
@@ -306,14 +364,12 @@ public class SqlAccuracyEvalIT {
 
         if (val instanceof java.sql.Date d) {
 
-            return d.toLocalDate()
-                    .toString();
+            return d.toLocalDate().toString();
         }
 
         if (val instanceof LocalDateTime ldt) {
 
-            return ldt.toLocalDate()
-                    .toString();
+            return ldt.toLocalDate().toString();
         }
 
         if (val instanceof LocalDate ld) {
@@ -342,7 +398,10 @@ public class SqlAccuracyEvalIT {
                 results.stream()
                         .collect(
                                 Collectors.groupingBy(
-                                        EvalResult::category,
+                                        r -> Objects.toString(
+                                                r.category(),
+                                                "UNKNOWN"
+                                        ),
                                         LinkedHashMap::new,
                                         Collectors.toList()
                                 )
@@ -364,6 +423,7 @@ public class SqlAccuracyEvalIT {
                             + items.size()
                             + " ("
                             + String.format(
+                            Locale.ROOT,
                             "%.1f%%",
                             pct(
                                     (int) passed,

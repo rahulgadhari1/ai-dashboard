@@ -5,6 +5,7 @@ import com.bayer.ai.aidashboard.adaptive.SqlLearningRepository;
 import com.bayer.ai.aidashboard.agent.AutonomousSqlAgentService;
 import com.bayer.ai.aidashboard.agent.AutonomousSqlAgentService.AgentRunResult;
 import com.bayer.ai.aidashboard.agent.AutonomousSqlAgentService.ResolutionMode;
+import com.bayer.ai.aidashboard.agent.FileRoutingPolicy;
 import com.bayer.ai.aidashboard.model.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -51,11 +53,29 @@ public class AgentService {
     @Value("${dashboard.temporal.display-zone:}")
     private String displayZoneOverride;
 
+    @Value("${dashboard.routing.file-policy-enabled:true}")
+    private boolean filePolicyEnabled;
+
+    private static final Map<String, String> EXTENSION_ALIASES = Map.ofEntries(
+            Map.entry("xls", "EXCEL"),
+            Map.entry("xlsx", "EXCEL"),
+            Map.entry("xlsm", "EXCEL"),
+            Map.entry("xlsb", "EXCEL"),
+            Map.entry("htm", "HTML"),
+            Map.entry("jpeg", "JPG"),
+            Map.entry("yml", "YAML")
+    );
+
     public DashboardResponse analyze(String prompt) {
         long startNs = System.nanoTime();
         try {
             if (prompt == null || prompt.isBlank()) {
                 return message(prompt, "Question is empty", "ERROR");
+            }
+
+            FileRoutingPolicy.Decision preRoute = evaluateFilePolicy(prompt, Collections.emptyList());
+            if (filePolicyEnabled && preRoute.route() == FileRoutingPolicy.Route.SQL) {
+                log.debug("FileRoutingPolicy steered prompt to SQL pipeline: reason='{}'", preRoute.reason());
             }
 
             AgentRunResult runResult = autonomousSqlAgentService.runFull(
@@ -103,6 +123,20 @@ public class AgentService {
         }
 
         if (runResult.mode() == ResolutionMode.FILE_SEARCH) {
+            List<String> candidatePaths = extractCandidatePaths(runResult.resolvedPath());
+            FileRoutingPolicy.Decision fileDecision = evaluateFilePolicy(prompt, candidatePaths);
+            if (filePolicyEnabled && fileDecision.route() == FileRoutingPolicy.Route.SQL) {
+                log.warn("FileRoutingPolicy flagged FILE_SEARCH for analytical prompt='{}' (reason='{}'); checking SQL fallback",
+                        prompt, fileDecision.reason());
+                String fallbackSql = runResult.context() == null ? null : runResult.context().finalSql();
+                if (fallbackSql != null && !fallbackSql.isBlank()) {
+                    List rows = normalizeTemporalRows(parseRows(runResult.rawPayloadJson()));
+                    markExecutedApprovedSafely(prompt, fallbackSql, rows);
+                    return dashboard(prompt, intent, rows, fallbackSql);
+                }
+                // Do not hard-fail with ERROR when no SQL payload exists; allow fileSearchFromPaths
+                // to return the result while recording the policy warning in logs.
+            }
             return fileSearchFromPaths(prompt, runResult.resolvedPath());
         }
 
@@ -118,6 +152,23 @@ public class AgentService {
         log.info("Agent analysis completed. steps={}, totalMs={}, records={}",
                 runResult.context().history().size(), elapsedMs(startNs), response.getRecordCount());
         return response;
+    }
+
+    private FileRoutingPolicy.Decision evaluateFilePolicy(String prompt, List<String> matchedFiles) {
+        if (!filePolicyEnabled) {
+            return new FileRoutingPolicy.Decision(FileRoutingPolicy.Route.SQL, "File policy disabled");
+        }
+        return FileRoutingPolicy.evaluate(prompt, matchedFiles);
+    }
+
+    private List<String> extractCandidatePaths(String rawPaths) {
+        if (rawPaths == null || rawPaths.isBlank() || rawPaths.startsWith("NO_")) {
+            return Collections.emptyList();
+        }
+        return Arrays.stream(rawPaths.split("\\R"))
+                .map(String::trim)
+                .filter(s -> !s.isBlank())
+                .toList();
     }
 
     private List normalizeTemporalRows(List rawRows) {
@@ -392,16 +443,42 @@ public class AgentService {
     }
 
     private FileWidgetItem fileItem(Path p) {
-        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
-        String type = n.endsWith(".csv") ? "CSV"
-                : (n.endsWith(".xlsx") || n.endsWith(".xls")) ? "EXCEL"
-                : n.endsWith(".pdf") ? "PDF" : "FILE";
+        Path fileNamePath = p == null ? null : p.getFileName();
+        String fileName = fileNamePath == null ? "unknown" : fileNamePath.toString();
+        String type = detectFileType(fileName);
+
+        long sizeBytes = 0L;
+        if (p != null) {
+            try {
+                sizeBytes = Files.size(p);
+            } catch (Exception ex) {
+                sizeBytes = p.toFile().length();
+            }
+        }
+
+        String encodedPath = URLEncoder.encode(
+                p == null ? "" : p.toString(),
+                StandardCharsets.UTF_8
+        );
+
         return new FileWidgetItem(
-                p.getFileName().toString(),
-                "/api/files/download?path=" + URLEncoder.encode(p.toString(), StandardCharsets.UTF_8),
-                p.toFile().length(),
+                fileName,
+                "/api/files/download?path=" + encodedPath,
+                sizeBytes,
                 type
         );
+    }
+
+    private String detectFileType(String fileName) {
+        if (fileName == null || fileName.isBlank()) {
+            return "FILE";
+        }
+        int dotIdx = fileName.lastIndexOf('.');
+        if (dotIdx < 0 || dotIdx == fileName.length() - 1) {
+            return "FILE";
+        }
+        String ext = fileName.substring(dotIdx + 1).toLowerCase(Locale.ROOT);
+        return EXTENSION_ALIASES.getOrDefault(ext, ext.toUpperCase(Locale.ROOT));
     }
 
     private DashboardResponse message(String prompt, String text, String type) {

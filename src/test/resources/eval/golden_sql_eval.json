@@ -10,6 +10,36 @@
     "orderSensitive": false
   },
   {
+    "id": "customers_by_type_simple",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "SIMPLE",
+    "expectedMode": "SQL",
+    "question": "Show customer count by customer type",
+    "goldenSql": "SELECT customer_type, COUNT(*) AS customer_count FROM public.customers GROUP BY customer_type ORDER BY customer_count DESC",
+    "orderSensitive": false
+  },
+  {
+    "id": "products_by_dosage_form_simple",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "SIMPLE",
+    "expectedMode": "SQL",
+    "question": "Show product count by dosage form",
+    "goldenSql": "SELECT dosage_form, COUNT(*) AS product_count FROM public.products GROUP BY dosage_form ORDER BY product_count DESC",
+    "orderSensitive": false
+  },
+  {
+    "id": "hcps_by_country_simple",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "SIMPLE",
+    "expectedMode": "SQL",
+    "question": "Show healthcare professional count by country",
+    "goldenSql": "SELECT country, COUNT(*) AS hcp_count FROM public.healthcare_professionals GROUP BY country ORDER BY hcp_count DESC",
+    "orderSensitive": false
+  },
+  {
     "id": "sales_by_category",
     "connectionId": "default",
     "category": "AGGREGATION",
@@ -28,6 +58,26 @@
     "question": "Show total stock on hand by warehouse region",
     "goldenSql": "SELECT w.region, COALESCE(SUM(i.stock_on_hand), 0) AS total_stock FROM public.inventory i JOIN public.warehouses w ON i.warehouse_id = w.warehouse_id GROUP BY w.region ORDER BY total_stock DESC",
     "orderSensitive": true
+  },
+  {
+    "id": "abstain_nonexistent_metric",
+    "connectionId": "default",
+    "category": "ABSTAIN",
+    "difficulty": "SIMPLE",
+    "expectedMode": "ABSTAIN",
+    "question": "Show galaxy warp drive telemetry by spacecraft hull",
+    "goldenSql": null,
+    "orderSensitive": false
+  },
+  {
+    "id": "file_search_check",
+    "connectionId": "default",
+    "category": "FILE_SEARCH",
+    "difficulty": "SIMPLE",
+    "expectedMode": "FILE_SEARCH",
+    "question": "Find local report files named sales_nov.csv",
+    "goldenSql": null,
+    "orderSensitive": false
   },
   {
     "id": "prescriptions_by_specialty",
@@ -50,6 +100,26 @@
     "orderSensitive": true
   },
   {
+    "id": "sales_by_customer_type",
+    "connectionId": "default",
+    "category": "JOIN_AGG",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show total sales amount and units sold by customer type",
+    "goldenSql": "SELECT c.customer_type, COALESCE(SUM(st.sales_amount), 0) AS total_sales, COALESCE(SUM(st.units_sold), 0) AS total_units FROM public.sales_transactions st JOIN public.customers c ON st.customer_id = c.customer_id GROUP BY c.customer_type ORDER BY total_sales DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "customers_by_region_and_type",
+    "connectionId": "default",
+    "category": "AGGREGATION",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show customer count by region and customer type",
+    "goldenSql": "SELECT region, customer_type, COUNT(*) AS customer_count FROM public.customers GROUP BY region, customer_type ORDER BY region, customer_type",
+    "orderSensitive": false
+  },
+  {
     "id": "sales_monthly_trend",
     "connectionId": "default",
     "category": "TREND",
@@ -57,6 +127,16 @@
     "expectedMode": "SQL",
     "question": "Show monthly sales amount trend over time",
     "goldenSql": "SELECT DATE_TRUNC('month', transaction_date) AS time_bucket, COALESCE(SUM(sales_amount), 0) AS total_sales FROM public.sales_transactions GROUP BY 1 ORDER BY 1",
+    "orderSensitive": true
+  },
+  {
+    "id": "prescriptions_by_therapeutic_area",
+    "connectionId": "default",
+    "category": "JOIN_AGG",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show total prescription count by product therapeutic area",
+    "goldenSql": "SELECT p.therapeutic_area, COALESCE(SUM(pr.prescription_count), 0) AS total_prescriptions FROM public.prescriptions pr JOIN public.products p ON pr.product_id = p.product_id GROUP BY p.therapeutic_area ORDER BY total_prescriptions DESC",
     "orderSensitive": true
   },
   {
@@ -78,6 +158,26 @@
     "question": "Show total spend amount by marketing channel",
     "goldenSql": "SELECT channel, COALESCE(SUM(spend_amount), 0) AS total_spend FROM public.marketing_campaigns GROUP BY channel ORDER BY total_spend DESC",
     "orderSensitive": true
+  },
+  {
+    "id": "campaign_perf_by_product_category",
+    "connectionId": "default",
+    "category": "JOIN_AGG",
+    "difficulty": "MEDIUM",
+    "expectedMode": "SQL",
+    "question": "Show total campaign revenue generated and clicks by product category",
+    "goldenSql": "SELECT p.category, COALESCE(SUM(cp.revenue_generated), 0) AS total_revenue, COALESCE(SUM(cp.clicks), 0) AS total_clicks FROM public.campaign_performance cp JOIN public.products p ON cp.product_id = p.product_id GROUP BY p.category ORDER BY total_revenue DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "file_analysis_check",
+    "connectionId": "default",
+    "category": "FILE_ANALYSIS",
+    "difficulty": "MEDIUM",
+    "expectedMode": "FILE_ANALYSIS",
+    "question": "Analyze local CSV file sales_nov.csv",
+    "goldenSql": null,
+    "orderSensitive": false
   },
   {
     "id": "sales_contribution_category",
@@ -130,6 +230,26 @@
     "orderSensitive": false
   },
   {
+    "id": "campaign_conversion_rate_by_channel",
+    "connectionId": "default",
+    "category": "RATIO",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Show conversions, clicks, and conversion rate percentage by marketing channel",
+    "goldenSql": "SELECT mc.channel, COALESCE(SUM(cp.conversions), 0) AS total_conversions, COALESCE(SUM(cp.clicks), 0) AS total_clicks, 100.0 * COALESCE(SUM(cp.conversions), 0) / NULLIF(SUM(cp.clicks), 0) AS conversion_rate_pct FROM public.campaign_performance cp JOIN public.marketing_campaigns mc ON cp.campaign_id = mc.campaign_id GROUP BY mc.channel ORDER BY conversion_rate_pct DESC",
+    "orderSensitive": true
+  },
+  {
+    "id": "multifact_channel_summary",
+    "connectionId": "default",
+    "category": "MULTI_FACT",
+    "difficulty": "HARD",
+    "expectedMode": "SQL",
+    "question": "Compare campaign count, spend amount, and revenue generated by marketing channel",
+    "goldenSql": "WITH camp_agg AS (SELECT channel, COUNT(DISTINCT campaign_id) AS campaign_count, COALESCE(SUM(spend_amount), 0) AS total_spend FROM public.marketing_campaigns GROUP BY channel), perf_agg AS (SELECT mc.channel, COALESCE(SUM(cp.revenue_generated), 0) AS total_revenue FROM public.campaign_performance cp JOIN public.marketing_campaigns mc ON cp.campaign_id = mc.campaign_id GROUP BY mc.channel) SELECT c.channel, c.campaign_count, c.total_spend, COALESCE(p.total_revenue, 0) AS total_revenue FROM camp_agg c LEFT JOIN perf_agg p ON c.channel = p.channel ORDER BY total_revenue DESC",
+    "orderSensitive": true
+  },
+  {
     "id": "multifact_product_summary",
     "connectionId": "default",
     "category": "MULTI_FACT",
@@ -140,32 +260,12 @@
     "orderSensitive": true
   },
   {
-    "id": "abstain_nonexistent_metric",
+    "id": "abstain_unmapped_biometric_metric",
     "connectionId": "default",
     "category": "ABSTAIN",
-    "difficulty": "SIMPLE",
+    "difficulty": "HARD",
     "expectedMode": "ABSTAIN",
-    "question": "Show galaxy warp drive telemetry by spacecraft hull",
-    "goldenSql": null,
-    "orderSensitive": false
-  },
-  {
-    "id": "file_search_check",
-    "connectionId": "default",
-    "category": "FILE_SEARCH",
-    "difficulty": "SIMPLE",
-    "expectedMode": "FILE_SEARCH",
-    "question": "Find local report files named sales_nov.csv",
-    "goldenSql": null,
-    "orderSensitive": false
-  },
-  {
-    "id": "file_analysis_check",
-    "connectionId": "default",
-    "category": "FILE_ANALYSIS",
-    "difficulty": "MEDIUM",
-    "expectedMode": "FILE_ANALYSIS",
-    "question": "Analyze local CSV file sales_nov.csv",
+    "question": "Show patient blood pressure telemetry by warehouse shelf",
     "goldenSql": null,
     "orderSensitive": false
   }
